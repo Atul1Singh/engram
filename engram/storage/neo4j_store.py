@@ -194,6 +194,152 @@ class Neo4jStore:
             )
 
     # ------------------------------------------------------------------
+    # Code-map replacement and read models
+    # ------------------------------------------------------------------
+
+    def replace_code_project(
+        self,
+        *,
+        project_uri: str,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        tenant_id: str | None = None,
+    ) -> None:
+        """Atomically replace the structural graph for one named project."""
+        tid = tenant_id or current_tenant_id()
+        allowed = {"CONTAINS", "DEFINES", "IMPORTS", "CALLS", "EXTENDS"}
+        if any(edge.get("edge_type") not in allowed for edge in edges):
+            raise ValueError("unsupported code graph relationship type")
+        with self.writer().session() as session:
+            tx = session.begin_transaction()
+            try:
+                # Only nodes carrying this project marker are eligible.  A
+                # project refresh cannot touch semantic memories or another project.
+                tx.run(
+                    "MATCH (n:Node {tenant_id: $tenant_id, project_uri: $project_uri}) "
+                    "DETACH DELETE n",
+                    tenant_id=tid,
+                    project_uri=project_uri,
+                )
+                tx.run(
+                    "UNWIND $nodes AS item "
+                    "MERGE (n:Node {tenant_id: $tenant_id, source_uri: item.source_uri}) "
+                    "SET n += item.properties, n.tenant_id = $tenant_id",
+                    tenant_id=tid,
+                    nodes=nodes,
+                )
+                for item in nodes:
+                    parent_uri = item.get("parent_uri")
+                    if not parent_uri:
+                        continue
+                    tx.run(
+                        "MATCH (p:Node {tenant_id: $tenant_id, source_uri: $parent_uri}) "
+                        "MATCH (c:Node {tenant_id: $tenant_id, source_uri: $child_uri}) "
+                        "MERGE (p)-[r:CONTAINS {relation_label: 'contains'}]->(c) "
+                        "SET r.status = 'ACTIVE', r.tenant_id = $tenant_id, "
+                        "r.parser = 'archive-hierarchy', r.confidence = 1.0, "
+                        "r.resolution = 'RESOLVED'",
+                        tenant_id=tid,
+                        parent_uri=parent_uri,
+                        child_uri=item["source_uri"],
+                    )
+                for edge in edges:
+                    edge_type = edge["edge_type"]
+                    tx.run(
+                        "MATCH (s:Node {tenant_id: $tenant_id, source_uri: $source_uri}) "
+                        "MATCH (o:Node {tenant_id: $tenant_id, source_uri: $target_uri}) "
+                        f"MERGE (s)-[r:{edge_type} {{relation_label: $relation_label}}]->(o) "
+                        "SET r += $properties, r.tenant_id = $tenant_id",
+                        tenant_id=tid,
+                        source_uri=edge["subject_uri"],
+                        target_uri=edge["object_uri"],
+                        relation_label=edge["relation_label"],
+                        properties=edge.get("properties") or {},
+                    )
+                tx.commit()
+            except Exception:
+                tx.rollback()
+                raise
+
+    def list_code_projects(self, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        tid = tenant_id or current_tenant_id()
+        cypher = (
+            "MATCH (n:Node {tenant_id: $tenant_id, node_type: 'PROJECT'}) "
+            "WHERE n.project_uri = n.source_uri "
+            "RETURN n.source_uri AS source_uri, coalesce(n.display_name, n.source_uri) AS name, "
+            "n.l0_abstract AS l0_abstract, n.created_at AS created_at "
+            "ORDER BY name"
+        )
+        with self.reader().session() as session:
+            return [dict(row) for row in session.run(cypher, tenant_id=tid)]
+
+    def code_map(
+        self,
+        *,
+        project_uri: str,
+        depth: int = 2,
+        limit: int = 200,
+        tenant_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        tid = tenant_id or current_tenant_id()
+        depth = max(0, min(int(depth), 6))
+        limit = max(1, min(int(limit), 500))
+        cypher = (
+            f"MATCH p=(root:Node {{tenant_id: $tenant_id, source_uri: $project_uri}})"
+            f"-[:CONTAINS|DEFINES*0..{depth}]->(n:Node) "
+            "WHERE n.tenant_id = $tenant_id AND n.project_uri = $project_uri "
+            "WITH collect(DISTINCT n)[0..$limit] AS nodes "
+            "UNWIND nodes AS n WITH collect(DISTINCT n) AS nodes "
+            "OPTIONAL MATCH (a)-[r:CONTAINS|DEFINES]->(b) "
+            "WHERE a IN nodes AND b IN nodes AND r.tenant_id = $tenant_id "
+            "RETURN [node IN nodes | {id: node.source_uri, source_uri: node.source_uri, "
+            "label: coalesce(node.display_name, node.relative_path, node.source_uri), "
+            "node_type: node.node_type, status: node.status, l0_abstract: node.l0_abstract, "
+            "relative_path: node.relative_path, language: node.language, signature: node.signature, "
+            "line_start: node.line_start, line_end: node.line_end}] AS nodes, "
+            "[rel IN collect(DISTINCT r) WHERE rel IS NOT NULL | {source: startNode(rel).source_uri, "
+            "target: endNode(rel).source_uri, type: type(rel), "
+            "label: coalesce(rel.relation_label, type(rel)), status: rel.status}] AS edges"
+        )
+        with self.reader().session() as session:
+            row = session.run(
+                cypher, tenant_id=tid, project_uri=project_uri, limit=limit
+            ).single()
+        if not row:
+            return {"nodes": [], "edges": []}
+        return {"nodes": [dict(node) for node in row["nodes"]], "edges": [dict(edge) for edge in row["edges"]]}
+
+    def code_node_details(
+        self, *, source_uri: str, tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        tid = tenant_id or current_tenant_id()
+        cypher = (
+            "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $source_uri}) "
+            "CALL { WITH n "
+            "OPTIONAL MATCH (n)-[r]->(other:Node) "
+            "WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id "
+            "RETURN collect(DISTINCT {source_uri: other.source_uri, display_name: other.display_name, "
+            "node_type: other.node_type, relation: type(r), label: r.relation_label, "
+            "source_path: r.source_path, line_start: r.line_start, line_end: r.line_end, "
+            "confidence: r.confidence, resolution: r.resolution}) AS outgoing } "
+            "CALL { WITH n "
+            "OPTIONAL MATCH (other:Node)-[r]->(n) "
+            "WHERE other.tenant_id = $tenant_id AND r.tenant_id = $tenant_id "
+            "RETURN collect(DISTINCT {source_uri: other.source_uri, display_name: other.display_name, "
+            "node_type: other.node_type, relation: type(r), label: r.relation_label, "
+            "source_path: r.source_path, line_start: r.line_start, line_end: r.line_end, "
+            "confidence: r.confidence, resolution: r.resolution}) AS incoming } "
+            "RETURN properties(n) AS node, outgoing, incoming"
+        )
+        with self.reader().session() as session:
+            row = session.run(cypher, tenant_id=tid, source_uri=source_uri).single()
+        if not row:
+            return None
+        node = dict(row["node"])
+        node.pop("l0_embedding", None)
+        return {"node": node, "outgoing": list(row["outgoing"] or []), "incoming": list(row["incoming"] or [])}
+
+    # ------------------------------------------------------------------
     # Vector search (§3.2 L1) — tenant-scoped
     # ------------------------------------------------------------------
 

@@ -25,6 +25,8 @@ def retry_event(event_id: str) -> EventResponse:
     event = state.sqlite.get_event(event_id, tenant_id=tenant_id)
     if event is None:
         raise HTTPException(status_code=404, detail="event not found")
+    if event.get("status") != "FAILED":
+        raise HTTPException(status_code=409, detail="only failed events can be retried")
     # Reset to RECEIVED and let the background worker try again.
     with state.sqlite.transaction() as conn:
         conn.execute(

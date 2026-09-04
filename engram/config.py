@@ -68,7 +68,7 @@ class CoreModelConfig(BaseModel):
 
 class FrontierLlmConfig(BaseModel):
     provider: Literal[
-        "openai", "openai_compat", "ollama", "ollama_cloud",
+        "openai", "openai_compat", "openai_responses", "ollama", "ollama_cloud",
         "groq", "gemini", "openrouter", "together", "deepseek",
     ] = "ollama_cloud"
     model_path: str = "kimi-k2.7-code:cloud"
@@ -76,6 +76,9 @@ class FrontierLlmConfig(BaseModel):
     api_key: str | None = None
     temperature: float = 0.3
     max_tokens: int = 4096
+    # Used only by Responses-API providers that expose explicit reasoning
+    # controls.  Leaving this unset preserves each provider's default.
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
 
 
 class FilesystemConfig(BaseModel):

@@ -6,6 +6,7 @@ built from the configured provider name. Supported:
   - "local"           → engram.models.providers.local_provider (Transformers)
   - "openai"          → engram.models.providers.openai_compat (api.openai.com)
   - "openai_compat"   → engram.models.providers.openai_compat (any base URL)
+  - "openai_responses" → OpenAI Responses API adapter (any compatible base URL)
   - "ollama"          → openai_compat with base URL http://localhost:11434/v1
   - "ollama_cloud"    → direct Ollama API at https://ollama.com/api
   - "groq"            → openai_compat with base URL https://api.groq.com/openai/v1
@@ -71,6 +72,9 @@ def build_frontier_provider(cfg: FrontierLlmConfig) -> FrontierLLMProvider:
     if provider == "ollama_cloud":
         from engram.models.providers.ollama_cloud import OllamaCloudFrontierProvider
         return OllamaCloudFrontierProvider(_patch_ollama_cloud_frontier(cfg))
+    if provider == "openai_responses":
+        from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+        return OpenAIResponsesFrontierProvider(cfg)
     if provider in _OPENAI_COMPAT_BASES:
         from engram.models.providers.openai_compat import OpenAICompatFrontierProvider
         configured_base = getattr(cfg, "api_base", None)

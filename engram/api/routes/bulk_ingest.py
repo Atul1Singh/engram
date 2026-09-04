@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from engram.api import schemas
 from engram.api.auth import AuthDep
+from engram.codegraph import CODE_SUFFIXES, CodeSourceFile, analyze_project, attach_embeddings
 from engram.deps import get_state
 from engram.tenancy import current_tenant_id
 from engram.uri import pair_id as pair_id_fn
@@ -31,6 +32,30 @@ class BulkRejectedRow(BaseModel):
     preview: str | None = None
 
 
+class BulkEventResponse(BaseModel):
+    """User-facing progress for one item accepted from a bulk upload."""
+
+    event_id: str
+    label: str
+    status: str
+    graph_status: str | None = None
+    retry_count: int = 0
+    error_message: str | None = None
+    created_at: str | None = None
+    processed_at: str | None = None
+
+
+class BulkCodeItemResponse(BaseModel):
+    """Immediate, deterministic source-code analysis status for one ZIP member."""
+
+    path: str
+    status: str
+    node_count: int = 0
+    relationship_count: int = 0
+    error_message: str | None = None
+    project_uri: str | None = None
+
+
 class BulkJobResponse(BaseModel):
     job_id: str
     status: str
@@ -40,10 +65,13 @@ class BulkJobResponse(BaseModel):
     rejected_count: int
     rejected_rows: list[BulkRejectedRow]
     event_ids: list[str]
+    events: list[BulkEventResponse] = Field(default_factory=list)
     source: str
     filename: str | None = None
     created_at: str | None = None
     completed_at: str | None = None
+    project_uri: str | None = None
+    code_items: list[BulkCodeItemResponse] = Field(default_factory=list)
 
 
 @dataclass
@@ -57,6 +85,7 @@ async def create_bulk_job(
     file: Annotated[UploadFile, File()],
     dry_run: Annotated[bool, Form()] = False,
     session_id: Annotated[str | None, Form()] = None,
+    project_name: Annotated[str | None, Form()] = None,
     file_format: Annotated[
         Literal["jsonl", "csv", "zip"] | None, Form()
     ] = None,
@@ -70,19 +99,68 @@ async def create_bulk_job(
 
     job_id = f"bulk-{uuid.uuid4().hex[:12]}"
     source = f"bulk_{fmt}"
+    code_sources: list[CodeSourceFile] = []
     if fmt == "jsonl":
         accepted, rejected = _parse_jsonl(raw, default_session_id=session_id, source=source)
     elif fmt == "csv":
         accepted, rejected = _parse_csv(raw, default_session_id=session_id, source=source)
     else:
-        accepted, rejected = _parse_zip(
+        accepted, rejected, code_sources = _parse_zip(
             raw, job_id=job_id, default_session_id=session_id, source=source
         )
-    if len(accepted) + len(rejected) > MAX_BULK_ROWS:
+    if len(accepted) + len(rejected) + len(code_sources) > MAX_BULK_ROWS:
         raise HTTPException(status_code=400, detail=f"bulk upload is limited to {MAX_BULK_ROWS} rows")
 
     state = get_state()
     tenant_id = current_tenant_id()
+    if code_sources and not (project_name or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail="project_name is required when a ZIP contains Python, TypeScript, or JavaScript files",
+        )
+
+    project_uri: str | None = None
+    code_items: list[dict[str, Any]] = []
+    code_failed = False
+    if code_sources:
+        graph = analyze_project((project_name or "").strip(), code_sources, core=state.core)
+        project_uri = graph.project_uri
+        if graph.ok and not dry_run:
+            try:
+                attach_embeddings(graph, state.embed)
+                state.neo4j.replace_code_project(
+                    project_uri=project_uri,
+                    nodes=graph.storage_nodes(),
+                    edges=graph.storage_edges(),
+                    tenant_id=tenant_id,
+                )
+            except Exception as err:
+                code_failed = True
+                code_items = [
+                    {
+                        "row_number": index,
+                        "path": result.path,
+                        "status": "FAILED",
+                        "node_count": result.node_count,
+                        "relationship_count": result.relationship_count,
+                        "error_message": f"Graph indexing failed: {err}",
+                    }
+                    for index, result in enumerate(graph.file_results, start=1)
+                ]
+        if not code_items:
+            code_failed = not graph.ok
+            status_name = "VALIDATED" if dry_run else ("INDEXED" if graph.ok else "FAILED")
+            code_items = [
+                {
+                    "row_number": index,
+                    "path": result.path,
+                    "status": status_name if result.status != "FAILED" else "FAILED",
+                    "node_count": result.node_count,
+                    "relationship_count": result.relationship_count,
+                    "error_message": result.error_message,
+                }
+                for index, result in enumerate(graph.file_results, start=1)
+            ]
     event_ids: list[str] = []
     if not dry_run:
         for item in accepted:
@@ -101,7 +179,9 @@ async def create_bulk_job(
             )
             event_ids.append(event_id)
 
-    status_text = "DRY_RUN" if dry_run else "QUEUED"
+    status_text = "DRY_RUN" if dry_run else (
+        "QUEUED" if event_ids else ("FAILED" if code_failed else "COMPLETE")
+    )
     state.sqlite.save_bulk_job(
         job_id=job_id,
         tenant_id=tenant_id,
@@ -109,12 +189,19 @@ async def create_bulk_job(
         filename=file.filename,
         dry_run=dry_run,
         status=status_text,
-        total_count=len(accepted) + len(rejected),
-        accepted_count=len(accepted),
+        total_count=len(accepted) + len(rejected) + len(code_sources),
+        accepted_count=len(accepted) + len(code_sources),
         rejected_count=len(rejected),
         rejected_rows=[r.model_dump() for r in rejected],
         event_ids=event_ids,
     )
+    if code_items:
+        state.sqlite.save_bulk_code_items(
+            job_id=job_id,
+            tenant_id=tenant_id,
+            project_uri=project_uri,
+            items=code_items,
+        )
     return _bulk_response(
         {
             "job_id": job_id,
@@ -123,12 +210,15 @@ async def create_bulk_job(
             "filename": file.filename,
             "dry_run": dry_run,
             "status": status_text,
-            "total_count": len(accepted) + len(rejected),
-            "accepted_count": len(accepted),
+            "total_count": len(accepted) + len(rejected) + len(code_sources),
+            "accepted_count": len(accepted) + len(code_sources),
             "rejected_count": len(rejected),
             "rejected_rows": [r.model_dump() for r in rejected],
             "event_ids": event_ids,
-        }
+            "project_uri": project_uri,
+        },
+        state=state,
+        tenant_id=tenant_id,
     )
 
 
@@ -140,7 +230,37 @@ def get_bulk_job(job_id: str) -> BulkJobResponse:
     if job is None:
         raise HTTPException(status_code=404, detail="bulk job not found")
     _refresh_bulk_job_status(state, job, tenant_id=tenant_id)
-    return _bulk_response(job)
+    return _bulk_response(job, state=state, tenant_id=tenant_id)
+
+
+@router.post("/{job_id}/events/{event_id}/retry", response_model=BulkEventResponse)
+def retry_failed_bulk_event(job_id: str, event_id: str) -> BulkEventResponse:
+    """Requeue exactly one failed upload item; successful items stay untouched."""
+    state = get_state()
+    tenant_id = current_tenant_id()
+    job = state.sqlite.get_bulk_job(job_id, tenant_id=tenant_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="bulk job not found")
+    if event_id not in set(job.get("event_ids") or []):
+        raise HTTPException(status_code=404, detail="event does not belong to this bulk job")
+    event = state.sqlite.get_event(event_id, tenant_id=tenant_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    if event.get("status") != "FAILED":
+        raise HTTPException(status_code=409, detail="only failed upload items can be retried")
+
+    with state.sqlite.transaction() as conn:
+        conn.execute(
+            "UPDATE events SET status = 'RECEIVED', error_message = NULL, "
+            "retry_count = retry_count + 1, processed_at = NULL "
+            "WHERE event_id = ? AND tenant_id = ? AND status = 'FAILED'",
+            (event_id, tenant_id),
+        )
+    state.sqlite.requeue_bulk_job(job_id, tenant_id=tenant_id)
+    refreshed = state.sqlite.get_event(event_id, tenant_id=tenant_id)
+    if refreshed is None:  # defensive: the event was checked above
+        raise HTTPException(status_code=404, detail="event not found")
+    return _bulk_event_response(state, refreshed, tenant_id=tenant_id)
 
 
 def _infer_format(filename: str) -> Literal["jsonl", "csv", "zip"] | None:
@@ -206,19 +326,24 @@ def _parse_csv(
 
 def _parse_zip(
     raw: bytes, *, job_id: str, default_session_id: str | None, source: str,
-) -> tuple[list[_Accepted], list[BulkRejectedRow]]:
+) -> tuple[list[_Accepted], list[BulkRejectedRow], list[CodeSourceFile]]:
     accepted: list[_Accepted] = []
     rejected: list[BulkRejectedRow] = []
+    code_sources: list[CodeSourceFile] = []
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw))
     except zipfile.BadZipFile:
-        return [], [_reject(1, "invalid ZIP archive", None)]
+        return [], [_reject(1, "invalid ZIP archive", None)], []
     logical_idx = 0
     for info in zf.infolist():
         if info.is_dir():
             continue
         name = info.filename
-        if not name.lower().endswith((".txt", ".md")):
+        suffix = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+        if name.startswith("/") or ".." in name.replace("\\", "/").split("/"):
+            rejected.append(_reject(logical_idx + 1, "unsafe ZIP member path", name))
+            continue
+        if not name.lower().endswith((".txt", ".md", ".py", ".ts", ".tsx", ".js", ".jsx")):
             rejected.append(_reject(logical_idx + 1, "unsupported ZIP member type", name))
             continue
         logical_idx += 1
@@ -229,6 +354,9 @@ def _parse_zip(
             continue
         if not content.strip():
             rejected.append(_reject(logical_idx, "document is empty", name))
+            continue
+        if f".{suffix}" in CODE_SUFFIXES:
+            code_sources.append(CodeSourceFile(path=name, content=content))
             continue
         try:
             req = schemas.IngestRequest(
@@ -247,7 +375,7 @@ def _parse_zip(
             accepted.append(_Accepted(row_number=logical_idx, request=req))
         except Exception as err:
             rejected.append(_reject(logical_idx, str(err), name))
-    return accepted, rejected
+    return accepted, rejected, code_sources
 
 
 def _accept_mapping(
@@ -321,7 +449,10 @@ def _refresh_bulk_job_status(state: Any, job: dict[str, Any], *, tenant_id: str)
         return
     event_ids = list(job.get("event_ids") or [])
     if not event_ids:
-        if int(job.get("accepted_count") or 0) == 0:
+        code_items = state.sqlite.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
+        if any(item.get("status") == "FAILED" for item in code_items):
+            _set_bulk_job_terminal(state, job, "FAILED", tenant_id=tenant_id)
+        elif code_items or int(job.get("accepted_count") or 0) == 0:
             _set_bulk_job_terminal(state, job, "COMPLETE", tenant_id=tenant_id)
         return
 
@@ -333,7 +464,9 @@ def _refresh_bulk_job_status(state: Any, job: dict[str, Any], *, tenant_id: str)
     statuses = {str(event["status"]) for event in events if event is not None}
     if not statuses or statuses & {"RECEIVED", "PROCESSING"}:
         return
-    if statuses <= {"COMPLETE", "GATED_SKIP", "INDEXED"}:
+    code_items = state.sqlite.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
+    code_failed = any(item.get("status") == "FAILED" for item in code_items)
+    if statuses <= {"COMPLETE", "GATED_SKIP", "INDEXED"} and not code_failed:
         _set_bulk_job_terminal(state, job, "COMPLETE", tenant_id=tenant_id)
     elif statuses <= {"COMPLETE", "GATED_SKIP", "INDEXED", "FAILED"}:
         _set_bulk_job_terminal(state, job, "FAILED", tenant_id=tenant_id)
@@ -354,7 +487,31 @@ def _set_bulk_job_terminal(
         job["status"] = status_text
 
 
-def _bulk_response(data: dict[str, Any]) -> BulkJobResponse:
+def _bulk_response(
+    data: dict[str, Any], *, state: Any | None = None, tenant_id: str | None = None,
+) -> BulkJobResponse:
+    events: list[BulkEventResponse] = []
+    code_items: list[BulkCodeItemResponse] = []
+    project_uri = data.get("project_uri")
+    if state is not None and tenant_id is not None:
+        for event_id in data.get("event_ids", []):
+            event = state.sqlite.get_event(event_id, tenant_id=tenant_id)
+            if event is not None:
+                events.append(_bulk_event_response(state, event, tenant_id=tenant_id))
+        code_rows = state.sqlite.get_bulk_code_items(data["job_id"], tenant_id=tenant_id)
+        code_items = [
+            BulkCodeItemResponse(
+                path=row["path"],
+                status=row["status"],
+                node_count=int(row.get("node_count") or 0),
+                relationship_count=int(row.get("relationship_count") or 0),
+                error_message=row.get("error_message"),
+                project_uri=row.get("project_uri"),
+            )
+            for row in code_rows
+        ]
+        if not project_uri and code_rows:
+            project_uri = code_rows[0].get("project_uri")
     return BulkJobResponse(
         job_id=data["job_id"],
         status=data["status"],
@@ -367,8 +524,44 @@ def _bulk_response(data: dict[str, Any]) -> BulkJobResponse:
             for r in data.get("rejected_rows", [])
         ],
         event_ids=list(data.get("event_ids", [])),
+        events=events,
         source=data["source"],
         filename=data.get("filename"),
         created_at=data.get("created_at"),
         completed_at=data.get("completed_at"),
+        project_uri=project_uri,
+        code_items=code_items,
     )
+
+
+def _bulk_event_response(state: Any, event: dict[str, Any], *, tenant_id: str) -> BulkEventResponse:
+    outbox = state.sqlite.get_fs_outbox(event["event_id"], tenant_id=tenant_id)
+    return BulkEventResponse(
+        event_id=event["event_id"],
+        label=_event_label(event),
+        status=str(event.get("status") or "RECEIVED"),
+        graph_status=(str(outbox["state"]) if outbox else None),
+        retry_count=int(event.get("retry_count") or 0),
+        error_message=event.get("error_message"),
+        created_at=event.get("created_at"),
+        processed_at=event.get("processed_at"),
+    )
+
+
+def _event_label(event: dict[str, Any]) -> str:
+    """Give ZIP members and tabular rows a useful label without new persistence."""
+    payload = event.get("payload") or {}
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            payload = {}
+    pair = payload.get("turn_pair") or payload.get("turn_group") or {}
+    user = pair.get("user") or {}
+    content = str(user.get("content") or "").strip()
+    prefix = "Uploaded document: "
+    if content.startswith(prefix):
+        return content[len(prefix):].strip() or "Uploaded document"
+    if content:
+        return content[:100]
+    return f"Upload item {event['event_id']}"

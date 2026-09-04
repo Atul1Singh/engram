@@ -155,6 +155,166 @@ class InMemoryKnowledgeGraph:
             )
 
     # ------------------------------------------------------------------
+    # Code-map replacement and read models
+    # ------------------------------------------------------------------
+
+    def replace_code_project(
+        self,
+        *,
+        project_uri: str,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        tenant_id: str | None = None,
+    ) -> None:
+        """Replace one structural project without affecting semantic memories."""
+        tid = tenant_id or current_tenant_id()
+        with self._lock:
+            stale = {
+                uri for (tenant, uri), node in self._nodes.items()
+                if tenant == tid and node.get("project_uri") == project_uri
+            }
+            for uri in stale:
+                self._nodes.pop((tid, uri), None)
+            self._edges = [
+                edge for edge in self._edges
+                if edge.tenant_id != tid
+                or (edge.subject_uri not in stale and edge.object_uri not in stale)
+            ]
+            for item in nodes:
+                props = dict(item.get("properties") or {})
+                uri = str(item["source_uri"])
+                self._nodes[(tid, uri)] = {**props, "source_uri": uri, "tenant_id": tid}
+            for item in nodes:
+                parent_uri = item.get("parent_uri")
+                if parent_uri:
+                    self.merge_edge(
+                        subject_uri=parent_uri,
+                        object_uri=item["source_uri"],
+                        edge_type="CONTAINS",
+                        relation_label="contains",
+                        properties={
+                            "parser": "archive-hierarchy", "confidence": 1.0,
+                            "resolution": "RESOLVED",
+                        },
+                        tenant_id=tid,
+                    )
+            for item in edges:
+                self.merge_edge(
+                    subject_uri=item["subject_uri"],
+                    object_uri=item["object_uri"],
+                    edge_type=item["edge_type"],
+                    relation_label=item["relation_label"],
+                    properties=dict(item.get("properties") or {}),
+                    tenant_id=tid,
+                )
+
+    def list_code_projects(self, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        tid = tenant_id or current_tenant_id()
+        with self._lock:
+            projects = [
+                {
+                    "source_uri": uri,
+                    "name": node.get("display_name") or uri,
+                    "l0_abstract": node.get("l0_abstract"),
+                    "created_at": node.get("created_at"),
+                }
+                for (tenant, uri), node in self._nodes.items()
+                if tenant == tid and node.get("node_type") == "PROJECT"
+                and node.get("project_uri") == uri
+            ]
+        return sorted(projects, key=lambda item: str(item["name"]).lower())
+
+    def code_map(
+        self,
+        *,
+        project_uri: str,
+        depth: int = 2,
+        limit: int = 200,
+        tenant_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        tid = tenant_id or current_tenant_id()
+        depth = max(0, min(int(depth), 6))
+        limit = max(1, min(int(limit), 500))
+        hierarchy = {"CONTAINS", "DEFINES"}
+        with self._lock:
+            if (tid, project_uri) not in self._nodes:
+                return {"nodes": [], "edges": []}
+            selected = {project_uri}
+            frontier = {project_uri}
+            for _ in range(depth):
+                next_frontier = {
+                    edge.object_uri
+                    for edge in self._edges
+                    if edge.tenant_id == tid and edge.type in hierarchy
+                    and edge.subject_uri in frontier and edge.object_uri not in selected
+                }
+                selected.update(next_frontier)
+                frontier = next_frontier
+                if not frontier or len(selected) >= limit:
+                    break
+            selected = set(sorted(selected)[:limit])
+            nodes = []
+            for uri in sorted(selected):
+                node = self._nodes[(tid, uri)]
+                nodes.append({
+                    "id": uri,
+                    "source_uri": uri,
+                    "label": node.get("display_name") or node.get("relative_path") or uri,
+                    "node_type": node.get("node_type"),
+                    "status": node.get("status"),
+                    "l0_abstract": node.get("l0_abstract"),
+                    "relative_path": node.get("relative_path"),
+                    "language": node.get("language"),
+                    "signature": node.get("signature"),
+                    "line_start": node.get("line_start"),
+                    "line_end": node.get("line_end"),
+                })
+            edges = [
+                {
+                    "source": edge.subject_uri,
+                    "target": edge.object_uri,
+                    "type": edge.type,
+                    "label": edge.relation_label,
+                    "status": edge.props.get("status"),
+                }
+                for edge in self._edges
+                if edge.tenant_id == tid and edge.type in hierarchy
+                and edge.subject_uri in selected and edge.object_uri in selected
+            ]
+            return {"nodes": nodes, "edges": edges}
+
+    def code_node_details(
+        self, *, source_uri: str, tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        tid = tenant_id or current_tenant_id()
+        with self._lock:
+            node = self._nodes.get((tid, source_uri))
+            if node is None:
+                return None
+            clean_node = {key: value for key, value in node.items() if key != "l0_embedding"}
+
+            def relation(edge: _Edge, other_uri: str) -> dict[str, Any]:
+                other = self._nodes.get((tid, other_uri), {})
+                return {
+                    "source_uri": other_uri,
+                    "display_name": other.get("display_name") or other_uri,
+                    "node_type": other.get("node_type"),
+                    "relation": edge.type,
+                    "label": edge.relation_label,
+                    "source_path": edge.props.get("source_path"),
+                    "line_start": edge.props.get("line_start"),
+                    "line_end": edge.props.get("line_end"),
+                    "confidence": edge.props.get("confidence"),
+                    "resolution": edge.props.get("resolution"),
+                }
+
+            outgoing = [relation(edge, edge.object_uri) for edge in self._edges
+                        if edge.tenant_id == tid and edge.subject_uri == source_uri]
+            incoming = [relation(edge, edge.subject_uri) for edge in self._edges
+                        if edge.tenant_id == tid and edge.object_uri == source_uri]
+            return {"node": clean_node, "outgoing": outgoing, "incoming": incoming}
+
+    # ------------------------------------------------------------------
     # Vector search
     # ------------------------------------------------------------------
 

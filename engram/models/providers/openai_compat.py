@@ -146,12 +146,18 @@ class OpenAICompatCoreProvider(CoreModelProvider):
         sys_text = system_prompt + _CORE_SYSTEM_SUFFIX
         if output_schema is not None:
             sys_text += "\n\nOutput schema:\n" + json.dumps(output_schema, indent=2)
+        effective_max_tokens = max_tokens or self.cfg.max_tokens
+        # Preserve the caller/configured value for the JSON-correction retry.
+        # Some OpenAI-compatible models (for example OpenCode Go) only accept
+        # a single temperature value, so silently switching it to 0.0 makes a
+        # recoverable malformed-JSON response become a hard provider failure.
+        effective_temperature = self.cfg.temperature if temperature is None else temperature
         started = time.perf_counter()
         try:
             resp = self._call_chat(
                 system=sys_text, user=user_prompt,
-                max_tokens=max_tokens or self.cfg.max_tokens,
-                temperature=self.cfg.temperature if temperature is None else temperature,
+                max_tokens=effective_max_tokens,
+                temperature=effective_temperature,
             )
         except openai.APIError as err:
             raise CoreModelError(f"openai-compat API error: {err}") from err
@@ -169,8 +175,8 @@ class OpenAICompatCoreProvider(CoreModelProvider):
             )
             resp = self._call_chat(
                 system=sys_text, user=retry_user,
-                max_tokens=max_tokens or self.cfg.max_tokens,
-                temperature=0.0,
+                max_tokens=effective_max_tokens,
+                temperature=effective_temperature,
             )
             raw_text = resp.choices[0].message.content or ""
             output = self.extract_json(raw_text)
@@ -292,3 +298,102 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
             content = getattr(delta, "content", None)
             if content:
                 yield content
+
+
+class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
+    """Frontier LLM through OpenAI's Responses API shape.
+
+    Some OpenAI-compatible gateways expose selected models only through
+    ``/responses`` rather than ``/chat/completions``.  Keeping this adapter
+    separate avoids silently sending an incompatible request to those models.
+    """
+
+    def __init__(self, cfg: FrontierLlmConfig) -> None:
+        if not cfg.api_key:
+            raise RuntimeError("frontier_llm.api_key is not set")
+        self.cfg = cfg
+        self._client = openai.OpenAI(
+            api_key=cfg.api_key,
+            base_url=getattr(cfg, "api_base", None),
+            timeout=60.0,
+            max_retries=0,
+        )
+
+    @resilient(
+        breaker="openai_responses_frontier",
+        failure_threshold=5, cool_down=30.0, max_attempts=3,
+        initial_delay=0.5, max_delay=8.0,
+        retry_on=_RETRYABLE,
+        log_context="openai_responses_frontier.answer",
+    )
+    def _call_responses(self, *, system: str, user: str):
+        kwargs: dict[str, Any] = {
+            "model": self.cfg.model_path,
+            "instructions": system,
+            "input": user,
+            "max_output_tokens": self.cfg.max_tokens,
+            "temperature": self.cfg.temperature,
+        }
+        if self.cfg.reasoning_effort is not None:
+            kwargs["reasoning"] = {"effort": self.cfg.reasoning_effort}
+        return self._client.responses.create(**kwargs)
+
+    def answer(
+        self,
+        *,
+        system_prompt: str,
+        msc: str,
+        user_query: str,
+        allow_need_more: bool = True,
+    ) -> FrontierVerdict:
+        system_text = (system_prompt or "") + "\n\n" + _FRONTIER_SYSTEM
+        if not allow_need_more:
+            system_text += (
+                "\n\nThis is the final call. You MUST emit ANSWER with a best-effort "
+                "answer even if context is incomplete."
+            )
+        user_text = f"<msc>\n{msc}\n</msc>\n\n<user_query>\n{user_query}\n</user_query>"
+        started = time.perf_counter()
+        try:
+            resp = self._call_responses(system=system_text, user=user_text)
+        except openai.APIError as err:
+            raise CoreModelError(f"openai-responses frontier API error: {err}") from err
+        latency_ms = (time.perf_counter() - started) * 1000
+        raw_text = _response_output_text(resp)
+
+        try:
+            data = CoreModelProvider.extract_json(raw_text)
+        except CoreModelError as err:
+            raise CoreModelError(
+                f"frontier returned unparseable output: {raw_text[:200]!r}"
+            ) from err
+        if not isinstance(data, dict) or data.get("verdict") not in {"ANSWER", "NEED_MORE"}:
+            raise CoreModelError(f"frontier returned invalid verdict: {raw_text[:200]!r}")
+
+        usage = getattr(resp, "usage", None)
+        return FrontierVerdict(
+            verdict=data["verdict"],
+            answer=data.get("answer"),
+            reason=data.get("reason"),
+            suggested_queries=data.get("suggested_queries") or [],
+            suggested_depth=data.get("suggested_depth"),
+            tokens_in=getattr(usage, "input_tokens", None) if usage else None,
+            tokens_out=getattr(usage, "output_tokens", None) if usage else None,
+            latency_ms=latency_ms,
+        )
+
+
+def _response_output_text(response: Any) -> str:
+    """Read output from standard and OpenAI-compatible Responses payloads."""
+    output_text = getattr(response, "output_text", None)
+    if output_text:
+        return str(output_text)
+
+    parts: list[str] = []
+    for item in getattr(response, "output", None) or []:
+        for content in getattr(item, "content", None) or []:
+            if getattr(content, "type", None) == "output_text":
+                text = getattr(content, "text", None)
+                if text:
+                    parts.append(str(text))
+    return "".join(parts)

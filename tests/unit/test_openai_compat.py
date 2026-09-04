@@ -117,10 +117,12 @@ def test_openai_compat_complete_returns_parsed_json():
 
 
 def test_openai_compat_retries_on_malformed_json():
-    """First response is garbage; retry fires with a correction prompt."""
+    """The correction retry keeps the configured provider temperature."""
     from engram.models.providers.openai_compat import OpenAICompatCoreProvider
 
-    cfg = CoreModelConfig(provider="openai", api_key="sk", model_path="gpt-4o-mini")
+    cfg = CoreModelConfig(
+        provider="openai", api_key="sk", model_path="gpt-4o-mini", temperature=1.0,
+    )
     provider = OpenAICompatCoreProvider(cfg)
 
     bad = MagicMock()
@@ -136,6 +138,10 @@ def test_openai_compat_retries_on_malformed_json():
     result = provider.complete(system_prompt="[GATE] ...", user_prompt="...")
     assert result.output == {"store": False, "reason": "pleasantry"}
     assert provider._client.chat.completions.create.call_count == 2
+    assert [
+        call.kwargs["temperature"]
+        for call in provider._client.chat.completions.create.call_args_list
+    ] == [1.0, 1.0]
 
 
 def test_openai_compat_disables_json_mode_for_ollama():
@@ -156,6 +162,47 @@ def test_build_frontier_works_for_openai():
     p = build_frontier_provider(cfg)
     from engram.models.providers.openai_compat import OpenAICompatFrontierProvider
     assert isinstance(p, OpenAICompatFrontierProvider)
+
+
+def test_build_frontier_works_for_openai_responses():
+    cfg = FrontierLlmConfig(
+        provider="openai_responses",
+        api_key="sk-test",
+        api_base="https://example.test/v1",
+        model_path="muse-spark-1.3-contributor",
+    )
+    p = build_frontier_provider(cfg)
+    from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+    assert isinstance(p, OpenAIResponsesFrontierProvider)
+
+
+def test_openai_responses_frontier_parses_verdict():
+    from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
+    cfg = FrontierLlmConfig(
+        provider="openai_responses",
+        api_key="sk-test",
+        api_base="https://example.test/v1",
+        model_path="muse-spark-1.3-contributor",
+        temperature=1.0,
+        reasoning_effort="low",
+    )
+    provider = OpenAIResponsesFrontierProvider(cfg)
+    response = MagicMock()
+    response.output_text = json.dumps({"verdict": "ANSWER", "answer": "Stored answer"})
+    response.usage = MagicMock(input_tokens=12, output_tokens=7)
+    provider._client.responses.create = MagicMock(return_value=response)
+
+    result = provider.answer(system_prompt="system", msc="context", user_query="question")
+
+    assert result.verdict == "ANSWER"
+    assert result.answer == "Stored answer"
+    assert result.tokens_in == 12
+    assert result.tokens_out == 7
+    call = provider._client.responses.create.call_args
+    assert call.kwargs["model"] == "muse-spark-1.3-contributor"
+    assert call.kwargs["temperature"] == 1.0
+    assert call.kwargs["reasoning"] == {"effort": "low"}
 
 
 def test_openai_compat_frontier_maps_api_errors_to_core_model_error():

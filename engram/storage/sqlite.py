@@ -110,6 +110,21 @@ CREATE TABLE IF NOT EXISTS bulk_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_bulk_jobs_tenant_created
     ON bulk_jobs(tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS bulk_code_items (
+    job_id              TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL DEFAULT '_default',
+    row_number          INTEGER NOT NULL,
+    path                TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    node_count          INTEGER NOT NULL DEFAULT 0,
+    relationship_count  INTEGER NOT NULL DEFAULT 0,
+    error_message       TEXT,
+    project_uri         TEXT,
+    PRIMARY KEY (job_id, row_number)
+);
+CREATE INDEX IF NOT EXISTS idx_bulk_code_items_job
+    ON bulk_code_items(tenant_id, job_id);
 """
 
 
@@ -330,6 +345,21 @@ class SqliteStore:
                 (state, error, event_id),
             )
 
+    def get_fs_outbox(
+        self, event_id: str, *, tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the graph-indexing state recorded for one ingestion event."""
+        if tenant_id is None:
+            row = self.get_conn().execute(
+                "SELECT * FROM fs_outbox WHERE event_id = ?", (event_id,)
+            ).fetchone()
+        else:
+            row = self.get_conn().execute(
+                "SELECT * FROM fs_outbox WHERE event_id = ? AND tenant_id = ?",
+                (event_id, tenant_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     # ------------------------------------------------------------------
     # Consolidation queue
     # ------------------------------------------------------------------
@@ -444,6 +474,15 @@ class SqliteStore:
                 params,
             )
 
+    def requeue_bulk_job(self, job_id: str, *, tenant_id: str) -> None:
+        """Mark a terminal bulk job active again after one failed event is retried."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE bulk_jobs SET status = 'QUEUED', completed_at = NULL "
+                "WHERE job_id = ? AND tenant_id = ?",
+                (job_id, tenant_id),
+            )
+
     def get_bulk_job(
         self, job_id: str, *, tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
@@ -463,3 +502,53 @@ class SqliteStore:
         d["rejected_rows"] = json.loads(d.get("rejected_rows") or "[]")
         d["event_ids"] = json.loads(d.get("event_ids") or "[]")
         return d
+
+    def save_bulk_code_items(
+        self,
+        *,
+        job_id: str,
+        tenant_id: str,
+        project_uri: str | None,
+        items: list[dict[str, Any]],
+    ) -> None:
+        """Persist immediate code-analysis progress alongside durable bulk jobs."""
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM bulk_code_items WHERE job_id = ? AND tenant_id = ?",
+                (job_id, tenant_id),
+            )
+            conn.executemany(
+                "INSERT INTO bulk_code_items "
+                "(job_id, tenant_id, row_number, path, status, node_count, "
+                "relationship_count, error_message, project_uri) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        job_id,
+                        tenant_id,
+                        int(item["row_number"]),
+                        str(item["path"]),
+                        str(item["status"]),
+                        int(item.get("node_count") or 0),
+                        int(item.get("relationship_count") or 0),
+                        item.get("error_message"),
+                        project_uri,
+                    )
+                    for item in items
+                ],
+            )
+
+    def get_bulk_code_items(
+        self, job_id: str, *, tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if tenant_id is None:
+            rows = self.get_conn().execute(
+                "SELECT * FROM bulk_code_items WHERE job_id = ? ORDER BY row_number", (job_id,)
+            ).fetchall()
+        else:
+            rows = self.get_conn().execute(
+                "SELECT * FROM bulk_code_items WHERE job_id = ? AND tenant_id = ? "
+                "ORDER BY row_number",
+                (job_id, tenant_id),
+            ).fetchall()
+        return [dict(row) for row in rows]

@@ -56,3 +56,24 @@ def test_chat_page_loads_and_sends_message(admin_logged_in_page: Page, base_url:
         }"""
     )
     assert len(response_text.strip()) > 0
+
+
+def test_chat_replaces_stale_browser_session(admin_logged_in_page: Page, base_url: str):
+    page = admin_logged_in_page
+    stale_session_id = "sess-stale-browser-id"
+
+    page.goto(f"{base_url}/admin/chat")
+    page.wait_for_selector('input[type="text"]', state="visible", timeout=30000)
+    page.evaluate(
+        """sessionId => window.localStorage.setItem('engram_chat_session_id', sessionId)""",
+        stale_session_id,
+    )
+    page.reload()
+    page.wait_for_selector('input[type="text"]', state="visible", timeout=30000)
+
+    session_id = page.evaluate(
+        "window.localStorage.getItem('engram_chat_session_id')"
+    )
+    assert session_id is not None
+    assert session_id.startswith("sess-")
+    assert session_id != stale_session_id

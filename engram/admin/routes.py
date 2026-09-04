@@ -308,6 +308,7 @@ async def admin_create_bulk_job(
     file: Annotated[UploadFile, File()],
     dry_run: Annotated[bool, Form()] = False,
     session_id: Annotated[str | None, Form()] = None,
+    project_name: Annotated[str | None, Form()] = None,
     file_format: Annotated[
         Literal["jsonl", "csv", "zip"] | None, Form()
     ] = None,
@@ -320,6 +321,7 @@ async def admin_create_bulk_job(
         file=file,
         dry_run=dry_run,
         session_id=session_id,
+        project_name=project_name,
         file_format=file_format,
     )
 
@@ -331,6 +333,15 @@ async def admin_get_bulk_job(request: Request, job_id: str):
     from engram.api.routes.bulk_ingest import get_bulk_job
 
     return get_bulk_job(job_id)
+
+
+@admin_router.post("/admin/api/ingest/bulk/{job_id}/events/{event_id}/retry")
+async def admin_retry_bulk_event(request: Request, job_id: str, event_id: str):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.bulk_ingest import retry_failed_bulk_event
+
+    return retry_failed_bulk_event(job_id, event_id)
 
 
 @admin_router.post("/admin/api/chat/completions")
@@ -352,13 +363,50 @@ async def admin_kg_graph(
     root_uri: str | None = Query(default=None),
     depth: int = Query(default=1, ge=0, le=4),
     limit: int = Query(default=100, ge=1, le=500),
-    type: Literal["ENTITY", "EVENT", "FACT", "DOCUMENT", "DIRECTORY", "SESSION_SUMMARY"] | None = Query(default=None),
+    type: Literal[
+        "ENTITY", "EVENT", "FACT", "DOCUMENT", "DIRECTORY", "SESSION_SUMMARY",
+        "PROJECT", "FILE", "CLASS", "FUNCTION", "METHOD", "EXTERNAL_MODULE",
+    ] | None = Query(default=None),
 ):
     verify_ui_auth(request)
     _bind_default_tenant()
     from engram.api.routes.kg import graph
 
     return graph(root_uri=root_uri, depth=depth, limit=limit, type=type)
+
+
+@admin_router.get("/admin/api/kg/projects")
+async def admin_code_projects(request: Request):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.kg import code_projects
+
+    return code_projects()
+
+
+@admin_router.get("/admin/api/kg/code-map")
+async def admin_code_map(
+    request: Request,
+    project_uri: str = Query(..., min_length=1),
+    depth: int = Query(default=2, ge=0, le=6),
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.kg import code_map
+
+    return code_map(project_uri=project_uri, depth=depth, limit=limit)
+
+
+@admin_router.get("/admin/api/kg/node-details")
+async def admin_code_node_details(
+    request: Request, source_uri: str = Query(..., min_length=1),
+):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.kg import code_node_details
+
+    return code_node_details(source_uri=source_uri)
 
 
 @admin_router.post("/admin/api/logout")
