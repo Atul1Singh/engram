@@ -250,6 +250,37 @@ class SqliteStore:
         d["payload"] = json.loads(d["payload"])
         return d
 
+    def list_session_events(
+        self, session_id: str, *, tenant_id: str = DEFAULT_TENANT_ID,
+    ) -> list[dict[str, Any]]:
+        """Return durable ingest events for one session in ledger order."""
+        rows = self.get_conn().execute(
+            "SELECT event_id, pair_id, payload, created_at FROM events "
+            "WHERE tenant_id = ? AND session_id = ? AND event_type = 'INGEST' "
+            "ORDER BY created_at ASC, event_id ASC",
+            (tenant_id, session_id),
+        ).fetchall()
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            event = dict(row)
+            event["payload"] = json.loads(event["payload"])
+            events.append(event)
+        return events
+
+    def list_session_rollups(
+        self, *, tenant_id: str = DEFAULT_TENANT_ID,
+    ) -> list[dict[str, Any]]:
+        """Return durable session metadata without exposing event payloads."""
+        rows = self.get_conn().execute(
+            "SELECT session_id, COUNT(*) AS pair_count, MIN(created_at) AS created_at, "
+            "MAX(created_at) AS last_active FROM events "
+            "WHERE tenant_id = ? AND session_id IS NOT NULL AND session_id != '' "
+            "AND event_type = 'INGEST' GROUP BY session_id "
+            "ORDER BY last_active DESC, session_id ASC",
+            (tenant_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def claim_pending_events(
         self, limit: int = 10, *, tenant_id: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -472,6 +503,15 @@ class SqliteStore:
                 "completed_at = COALESCE(completed_at, datetime('now')) "
                 f"WHERE job_id = ?{tenant_clause}",
                 params,
+            )
+
+    def mark_bulk_job_processing(self, job_id: str, *, tenant_id: str) -> None:
+        """Mark an active bulk job as processing without setting completed_at."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE bulk_jobs SET status = 'PROCESSING' "
+                "WHERE job_id = ? AND tenant_id = ? AND status = 'QUEUED'",
+                (job_id, tenant_id),
             )
 
     def requeue_bulk_job(self, job_id: str, *, tenant_id: str) -> None:

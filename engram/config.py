@@ -55,7 +55,7 @@ _OPENAI_COMPAT_PROVIDERS = (
 class CoreModelConfig(BaseModel):
     # local | Ollama | any OpenAI-compatible provider (§engram.models.providers)
     provider: Literal[
-        "local", "openai", "openai_compat", "ollama", "ollama_cloud",
+        "local", "openai", "openai_compat", "openai_responses", "ollama", "ollama_cloud",
         "groq", "gemini", "openrouter", "together", "deepseek",
     ] = "ollama_cloud"
     model_path: str = "kimi-k2.7-code:cloud"

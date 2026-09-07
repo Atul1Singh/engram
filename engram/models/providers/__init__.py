@@ -56,6 +56,9 @@ def build_core_provider(cfg: CoreModelConfig) -> CoreModelProvider:
     if provider == "ollama_cloud":
         from engram.models.providers.ollama_cloud import OllamaCloudCoreProvider
         return OllamaCloudCoreProvider(_patch_ollama_cloud_core(cfg))
+    if provider == "openai_responses":
+        from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
+        return OpenAIResponsesCoreProvider(cfg)
     if provider in _OPENAI_COMPAT_BASES:
         from engram.models.providers.openai_compat import OpenAICompatCoreProvider
         # Swap in the resolved base URL without mutating the caller's config.
@@ -63,7 +66,7 @@ def build_core_provider(cfg: CoreModelConfig) -> CoreModelProvider:
         return OpenAICompatCoreProvider(patched)
     raise NotImplementedError(
         f"core_model.provider={cfg.provider!r} is not wired. "
-        f"Supported: local, ollama_cloud, {', '.join(_OPENAI_COMPAT_BASES)}."
+        f"Supported: local, ollama_cloud, openai_responses, {', '.join(_OPENAI_COMPAT_BASES)}."
     )
 
 

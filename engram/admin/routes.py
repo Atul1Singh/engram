@@ -185,6 +185,103 @@ def _configured_admin_key() -> str | None:
         return os.environ.get("ENGRAM_ADMIN_KEY")
 
 
+def _event_pair(event: dict) -> dict | None:
+    """Read a user/assistant pair from a durable ingest event."""
+    payload = event.get("payload") or {}
+    pair = payload.get("turn_pair") or payload.get("turn_group")
+    if not isinstance(pair, dict):
+        return None
+    user = pair.get("user")
+    assistant = pair.get("assistant")
+    if not isinstance(user, dict) or not isinstance(assistant, dict):
+        return None
+    if not isinstance(user.get("content"), str) or not isinstance(assistant.get("content"), str):
+        return None
+    return {
+        "key": str(event.get("pair_id") or event.get("event_id")),
+        "user": user,
+        "assistant": assistant,
+        "created_at": str(event.get("created_at") or ""),
+    }
+
+
+def _cache_pairs(session_id: str, data: dict) -> list[dict]:
+    """Convert cached session turns into deterministic, de-duplicable pairs."""
+    turns = data.get("turns") or []
+    pairs: list[dict] = []
+    index = 0
+    while index + 1 < len(turns):
+        user, assistant = turns[index], turns[index + 1]
+        if user.get("role") != "user" or assistant.get("role") != "assistant":
+            index += 1
+            continue
+        user_idx, assistant_idx = user.get("turn_idx"), assistant.get("turn_idx")
+        key = (
+            pair_id_fn(session_id, user_idx, assistant_idx)
+            if isinstance(user_idx, int) and isinstance(assistant_idx, int)
+            else f"cache:{index}"
+        )
+        pairs.append({
+            "key": key,
+            "user": user,
+            "assistant": assistant,
+            "created_at": str(user.get("timestamp") or data.get("created_at") or ""),
+        })
+        index += 2
+    return pairs
+
+
+def _history_payload(state, *, session_id: str, tenant_id: str) -> dict | None:
+    """Merge cached and durable session turns for the Admin read-only view."""
+    cached = state.session_cache.get(session_id, tenant_id=tenant_id)
+    ledger_events = state.sqlite.list_session_events(session_id, tenant_id=tenant_id)
+    if cached is None and not ledger_events:
+        return None
+
+    pairs: dict[str, dict] = {}
+    for event in ledger_events:
+        pair = _event_pair(event)
+        if pair is not None:
+            pairs[pair["key"]] = pair
+    if cached is not None:
+        # Cache contains the latest canonical session state, including a turn
+        # that may not have reached the durable ledger yet.
+        for pair in _cache_pairs(session_id, cached):
+            pairs[pair["key"]] = pair
+
+    ordered_pairs = sorted(
+        pairs.values(),
+        key=lambda pair: (
+            not isinstance(pair["user"].get("turn_idx"), int),
+            pair["user"].get("turn_idx", 0),
+            pair["created_at"],
+            pair["key"],
+        ),
+    )
+    turns: list[dict] = []
+    for pair in ordered_pairs:
+        for role in ("user", "assistant"):
+            turn = pair[role]
+            turns.append({
+                "role": role,
+                "content": turn["content"],
+                "timestamp": turn.get("timestamp") or pair["created_at"],
+                "turn_idx": turn.get("turn_idx"),
+            })
+
+    first_ledger = ledger_events[0]["created_at"] if ledger_events else None
+    return {
+        "session_id": session_id,
+        "status": (cached or {}).get("status", "ARCHIVED"),
+        "created_at": (cached or {}).get("created_at") or first_ledger,
+        "last_active": (
+            turns[-1]["timestamp"] if turns else (ledger_events[-1]["created_at"] if ledger_events else None)
+        ),
+        "turn_count": len(turns),
+        "turns": turns,
+    }
+
+
 @admin_router.get("/admin/api/stats")
 async def admin_stats(request: Request):
     verify_ui_auth(request)
@@ -231,22 +328,50 @@ async def admin_pipeline(request: Request):
 @admin_router.get("/admin/api/sessions")
 async def admin_sessions(request: Request):
     verify_ui_auth(request)
-    state, _tenant = _bind_default_tenant()
+    state, tenant = _bind_default_tenant()
     try:
-        raw_sessions = state.session_cache.list_sessions()
-        sessions = []
+        raw_sessions = state.session_cache.list_sessions(tenant_id=tenant.tenant_id)
+        sessions_by_id = {}
         for data in raw_sessions:
             sid = data.get("session_id", "")
-            sessions.append({
+            if not sid:
+                continue
+            last_turn = (data.get("turns") or [])[-1] if data.get("turns") else {}
+            sessions_by_id[sid] = {
                 "id": sid,
                 "status": data.get("status", "ACTIVE"),
                 "turns": len(data.get("turns", [])),
-                "last_active": data.get("created_at", ""),
-            })
+                "last_active": last_turn.get("timestamp") or data.get("created_at", ""),
+                "history_available": True,
+            }
+        for row in state.sqlite.list_session_rollups(tenant_id=tenant.tenant_id):
+            sid = row["session_id"]
+            if sid in sessions_by_id:
+                continue
+            sessions_by_id[sid] = {
+                "id": sid,
+                "status": "ARCHIVED",
+                "turns": int(row["pair_count"]) * 2,
+                "last_active": row["last_active"],
+                "history_available": True,
+            }
+        sessions = list(sessions_by_id.values())
         sessions.sort(key=lambda s: s["last_active"] or "", reverse=True)
         return JSONResponse({"sessions": sessions})
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@admin_router.get("/admin/api/sessions/{session_id}/history")
+async def admin_session_history(request: Request, session_id: str):
+    verify_ui_auth(request)
+    state, tenant = _bind_default_tenant()
+    payload = _history_payload(
+        state, session_id=session_id, tenant_id=tenant.tenant_id,
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="session history not found")
+    return JSONResponse(payload)
 
 
 @admin_router.post("/admin/api/sessions")

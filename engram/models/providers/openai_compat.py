@@ -192,6 +192,93 @@ class OpenAICompatCoreProvider(CoreModelProvider):
         )
 
 
+class OpenAIResponsesCoreProvider(CoreModelProvider):
+    """Core Model through the OpenAI Responses API shape.
+
+    This is used for gateways where a selected model, such as Muse Spark,
+    is exposed through ``/responses`` but not ``/chat/completions``.
+    """
+
+    def __init__(self, cfg: CoreModelConfig) -> None:
+        if not cfg.api_key:
+            raise RuntimeError("core_model.api_key is not set")
+        self.cfg = cfg
+        self._client = openai.OpenAI(
+            api_key=cfg.api_key,
+            base_url=cfg.api_base,
+            timeout=cfg.timeout_seconds,
+            max_retries=0,
+        )
+
+    @resilient(
+        breaker="openai_responses_core",
+        failure_threshold=5, cool_down=30.0, max_attempts=3,
+        initial_delay=0.5, max_delay=8.0,
+        retry_on=_RETRYABLE,
+        log_context="openai_responses_core.complete",
+    )
+    def _call_responses(
+        self, *, system: str, user: str, max_tokens: int, temperature: float,
+    ):
+        return self._client.responses.create(
+            model=self.cfg.model_path,
+            instructions=system,
+            input=user,
+            max_output_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        output_schema: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> CompletionResult:
+        sys_text = system_prompt + _CORE_SYSTEM_SUFFIX
+        if output_schema is not None:
+            sys_text += "\n\nOutput schema:\n" + json.dumps(output_schema, indent=2)
+        effective_max_tokens = max_tokens or self.cfg.max_tokens
+        effective_temperature = self.cfg.temperature if temperature is None else temperature
+        started = time.perf_counter()
+        try:
+            resp = self._call_responses(
+                system=sys_text,
+                user=user_prompt,
+                max_tokens=effective_max_tokens,
+                temperature=effective_temperature,
+            )
+        except openai.APIError as err:
+            raise CoreModelError(f"openai-responses API error: {err}") from err
+        raw_text = _response_output_text(resp)
+
+        try:
+            output = self.extract_json(raw_text)
+        except CoreModelError:
+            log.info("openai_responses_core: malformed JSON, retrying with correction")
+            resp = self._call_responses(
+                system=sys_text,
+                user=(f"{user_prompt}\n\nYour previous response was not valid JSON. "
+                      "Respond with ONLY the JSON object, no prose or fences."),
+                max_tokens=effective_max_tokens,
+                temperature=effective_temperature,
+            )
+            raw_text = _response_output_text(resp)
+            output = self.extract_json(raw_text)
+
+        latency_ms = (time.perf_counter() - started) * 1000
+        usage = getattr(resp, "usage", None)
+        return CompletionResult(
+            output=output,
+            raw_text=raw_text,
+            tokens_in=getattr(usage, "input_tokens", None) if usage else None,
+            tokens_out=getattr(usage, "output_tokens", None) if usage else None,
+            latency_ms=latency_ms,
+        )
+
+
 class OpenAICompatFrontierProvider(FrontierLLMProvider):
     """Frontier LLM via any OpenAI-compatible endpoint."""
 

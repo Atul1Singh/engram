@@ -462,7 +462,16 @@ def _refresh_bulk_job_status(state: Any, job: dict[str, Any], *, tenant_id: str)
         return
 
     statuses = {str(event["status"]) for event in events if event is not None}
-    if not statuses or statuses & {"RECEIVED", "PROCESSING"}:
+    if not statuses:
+        return
+    # The API returns 202 before the worker has claimed an event. Once at
+    # least one event is claimed or reaches an intermediate ingest state, the
+    # Admin UI should show real progress rather than a misleading QUEUED label.
+    if statuses & {"PROCESSING", "GATED_STORE", "INDEXED"}:
+        state.sqlite.mark_bulk_job_processing(job["job_id"], tenant_id=tenant_id)
+        job["status"] = "PROCESSING"
+        return
+    if statuses & {"RECEIVED"}:
         return
     code_items = state.sqlite.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
     code_failed = any(item.get("status") == "FAILED" for item in code_items)
