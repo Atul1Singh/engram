@@ -8,6 +8,7 @@ import json
 import uuid
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
@@ -249,15 +250,22 @@ def retry_failed_bulk_event(job_id: str, event_id: str) -> BulkEventResponse:
     if event.get("status") != "FAILED":
         raise HTTPException(status_code=409, detail="only failed upload items can be retried")
 
-    with state.sqlite.transaction() as conn:
-        conn.execute(
-            "UPDATE events SET status = 'RECEIVED', error_message = NULL, "
-            "retry_count = retry_count + 1, processed_at = NULL "
-            "WHERE event_id = ? AND tenant_id = ? AND status = 'FAILED'",
-            (event_id, tenant_id),
-        )
+    if hasattr(state.sqlite, "retry_event") and state.cfg.temporal.enabled:
+        refreshed = state.sqlite.retry_event(event_id, tenant_id=tenant_id)
+        if refreshed is None:
+            raise HTTPException(status_code=409, detail="only failed upload items can be retried")
+    else:
+        with state.sqlite.transaction() as conn:
+            conn.execute(
+                "UPDATE events SET status = 'RECEIVED', error_message = NULL, "
+                "retry_count = retry_count + 1, processed_at = NULL "
+                "WHERE event_id = ? AND tenant_id = ? AND status = 'FAILED'",
+                (event_id, tenant_id),
+            )
     state.sqlite.requeue_bulk_job(job_id, tenant_id=tenant_id)
-    refreshed = state.sqlite.get_event(event_id, tenant_id=tenant_id)
+    refreshed = state.sqlite.get_event(event_id, tenant_id=tenant_id) if not (
+        hasattr(state.sqlite, "retry_event") and state.cfg.temporal.enabled
+    ) else refreshed
     if refreshed is None:  # defensive: the event was checked above
         raise HTTPException(status_code=404, detail="event not found")
     return _bulk_event_response(state, refreshed, tenant_id=tenant_id)
@@ -536,8 +544,8 @@ def _bulk_response(
         events=events,
         source=data["source"],
         filename=data.get("filename"),
-        created_at=data.get("created_at"),
-        completed_at=data.get("completed_at"),
+        created_at=_timestamp_string(data.get("created_at")),
+        completed_at=_timestamp_string(data.get("completed_at")),
         project_uri=project_uri,
         code_items=code_items,
     )
@@ -552,9 +560,18 @@ def _bulk_event_response(state: Any, event: dict[str, Any], *, tenant_id: str) -
         graph_status=(str(outbox["state"]) if outbox else None),
         retry_count=int(event.get("retry_count") or 0),
         error_message=event.get("error_message"),
-        created_at=event.get("created_at"),
-        processed_at=event.get("processed_at"),
+        created_at=_timestamp_string(event.get("created_at")),
+        processed_at=_timestamp_string(event.get("processed_at")),
     )
+
+
+def _timestamp_string(value: object | None) -> str | None:
+    """Normalize SQLite text and PostgreSQL datetime values for API output."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
 
 
 def _event_label(event: dict[str, Any]) -> str:

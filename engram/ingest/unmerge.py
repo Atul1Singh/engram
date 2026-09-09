@@ -18,6 +18,7 @@ from slugify import slugify
 from engram import frontmatter, prompts
 from engram.models.core import CoreModelProvider
 from engram.models.embeddings import EmbeddingService
+from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.neo4j_store import Neo4jStore
 from engram.storage.sqlite import SqliteStore
@@ -57,10 +58,11 @@ def unmerge(
         merged_node={"source_uri": merged_uri, "l0_abstract": merged_abstract},
         source_extractions=extractions,
     )
-    result = core.complete(
-        system_prompt=prompt,
-        user_prompt="Return the split JSON.",
-    )
+    with model_request_session(merged_uri):
+        result = core.complete(
+            system_prompt=prompt,
+            user_prompt="Return the split JSON.",
+        )
     out = result.output if isinstance(result.output, dict) else {}
     splits = out.get("splits") or []
     if not splits:

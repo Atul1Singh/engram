@@ -26,7 +26,10 @@ def cmd_init(_args: argparse.Namespace) -> int:
     print(f"Redis ping: {state.session_cache.ping()}")
     print("Ensuring Neo4j indexes…")
     state.neo4j.ensure_indexes()
-    print(f"SQLite: {state.cfg.event_ledger.path}")
+    if state.cfg.event_ledger.backend == "postgres":
+        print("Control plane: PostgreSQL")
+    else:
+        print(f"Control plane: SQLite ({state.cfg.event_ledger.path})")
     print(f"Filesystem: {state.fs.data_dir}")
     print("init OK")
     return 0
@@ -85,9 +88,90 @@ def cmd_decay(_args: argparse.Namespace) -> int:
 def cmd_migrate(_args: argparse.Namespace) -> int:
     from engram.config import get_config
     from engram.migrations.runner import run_pending
-    summary = run_pending(get_config())
+
+    cfg = get_config()
+    if cfg.event_ledger.backend == "postgres":
+        raise SystemExit(
+            "engram migrate is SQLite-only; use 'engram postgres-migrate'"
+        )
+    summary = run_pending(cfg)
     print(json.dumps(summary, indent=2))
     return 0
+
+
+def cmd_postgres_migrate(_args: argparse.Namespace) -> int:
+    """Apply forward-only Alembic migrations to the Postgres control plane."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    # Resolve from the installed package so this command works in the slim
+    # runtime image as well as from a source checkout.
+    alembic_config = Config()
+    alembic_config.set_main_option(
+        "script_location", str(Path(__file__).resolve().parent / "migrations" / "alembic")
+    )
+    command.upgrade(alembic_config, "head")
+    return 0
+
+
+def cmd_import_sqlite(args: argparse.Namespace) -> int:
+    """Import a stopped legacy SQLite ledger during a maintenance window."""
+    from engram.config import get_config
+    from engram.migrations.import_sqlite import import_sqlite
+    from engram.migrations.verification import preflight_sqlite_import, validate_sqlite_import
+    from engram.storage.postgres import PostgresStore
+
+    cfg = get_config()
+    if cfg.event_ledger.backend != "postgres" or not cfg.event_ledger.dsn:
+        raise SystemExit("import-sqlite requires event_ledger.backend=postgres and event_ledger.dsn")
+    # The target must already have been migrated. Do not let a validation or
+    # import command implicitly create schema outside Alembic.
+    store = PostgresStore(
+        cfg.event_ledger.dsn,
+        initialize_schema=False,
+        ingest_task_queue=cfg.temporal.ingest_task_queue,
+        consolidation_task_queue=cfg.temporal.consolidation_task_queue,
+    )
+    preflight = preflight_sqlite_import(args.source, store)
+    if not preflight["target_empty"]:
+        raise SystemExit(
+            "refusing SQLite import: target Postgres control plane is not empty; "
+            "restore or create a fresh target database before retrying"
+        )
+    imported = import_sqlite(args.source, store)
+    validation = validate_sqlite_import(args.source, store)
+    print(json.dumps({
+        "preflight": preflight,
+        "imported": imported,
+        "validation": validation,
+    }, indent=2))
+    return 0 if validation["valid"] else 1
+
+
+def cmd_postgres_import_preflight(args: argparse.Namespace) -> int:
+    """Read-only source/target validation before a SQLite import."""
+    from engram.config import get_config
+    from engram.migrations.verification import preflight_sqlite_import
+    from engram.storage.postgres import PostgresStore
+
+    cfg = get_config()
+    if cfg.event_ledger.backend != "postgres" or not cfg.event_ledger.dsn:
+        raise SystemExit(
+            "postgres-import-preflight requires event_ledger.backend=postgres and event_ledger.dsn"
+        )
+    report = preflight_sqlite_import(
+        args.source,
+        PostgresStore(
+            cfg.event_ledger.dsn,
+            initialize_schema=False,
+            ingest_task_queue=cfg.temporal.ingest_task_queue,
+            consolidation_task_queue=cfg.temporal.consolidation_task_queue,
+        ),
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["target_empty"] else 2
 
 
 def cmd_train(args: argparse.Namespace) -> int:
@@ -121,10 +205,11 @@ def cmd_train(args: argparse.Namespace) -> int:
 def cmd_admin(args: argparse.Namespace) -> int:
     """Admin helpers for tenant management (CLI-local; doesn't need the API)."""
     from engram.config import get_config
+    from engram.storage import build_control_plane_store
     from engram.tenancy import TenantQuotas, TenantRegistry
 
     cfg = get_config()
-    reg = TenantRegistry(cfg.event_ledger.path)
+    reg = TenantRegistry(build_control_plane_store(cfg))
 
     if args.action == "create-tenant":
         quotas = TenantQuotas(
@@ -219,6 +304,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("rebuild-kg", help="Rebuild Neo4j from the filesystem (§2.3)")
     sub.add_parser("decay", help="Run the daily decay pass (§10.3)")
     sub.add_parser("migrate", help="Run pending schema migrations (§13.5)")
+    sub.add_parser("postgres-migrate", help="Apply Postgres control-plane Alembic migrations")
+    p_import = sub.add_parser("import-sqlite", help="Import a stopped SQLite ledger into Postgres")
+    p_import.add_argument("--source", required=True, help="Path to the legacy event_ledger.db")
+    p_preflight = sub.add_parser(
+        "postgres-import-preflight",
+        help="Read-only validation before importing a stopped SQLite ledger",
+    )
+    p_preflight.add_argument("--source", required=True, help="Path to the legacy event_ledger.db")
 
     # engram train <phase>
     train_p = sub.add_parser("train", help="Training pipeline (§14)")
@@ -269,6 +362,9 @@ def main(argv: list[str] | None = None) -> int:
         "rebuild-kg": cmd_rebuild_kg,
         "decay": cmd_decay,
         "migrate": cmd_migrate,
+        "postgres-migrate": cmd_postgres_migrate,
+        "import-sqlite": cmd_import_sqlite,
+        "postgres-import-preflight": cmd_postgres_import_preflight,
         "train": cmd_train,
         "admin": cmd_admin,
     }[args.cmd](args)

@@ -1,7 +1,7 @@
 """`engram rebuild-kg` — reconstruct Neo4j from the filesystem + extractions (§2.3).
 
-The filesystem holds the canonical node content; the SQLite `extractions`
-table holds the source-of-truth for semantic edges (RELATES_TO). Together
+The filesystem holds the canonical node content; the control-plane
+`extractions` table holds the source-of-truth for semantic edges (RELATES_TO). Together
 they fully reconstruct the KG. This routine:
 
   1. Wipes every :Node in Neo4j.
@@ -23,9 +23,9 @@ from engram import frontmatter
 from engram import uri as uri_mod
 from engram.config import EngramConfig
 from engram.models.embeddings import EmbeddingService
+from engram.storage import ControlPlaneStoreType, build_control_plane_store
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.neo4j_store import Neo4jStore
-from engram.storage.sqlite import SqliteStore
 from engram.tenancy import DEFAULT_TENANT_ID
 
 log = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
     neo4j = Neo4jStore(cfg.knowledge_graph)
     neo4j.ensure_indexes()
     embed = EmbeddingService.get(cfg.gating)
-    sqlite = SqliteStore(cfg.event_ledger.path)
+    control_plane = build_control_plane_store(cfg)
     stats = {"nodes_written": 0, "edges_written": 0, "failed": 0}
 
     # Wipe existing :Node entries
@@ -44,7 +44,7 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
         session.run("MATCH (n:Node) DETACH DELETE n")
 
     # Pass 1: nodes + CONTAINS, walking each tenant under its own URI scope.
-    for tenant_id, tenant_root in _tenant_roots(fs, sqlite):
+    for tenant_id, tenant_root in _tenant_roots(fs, control_plane):
         for path in sorted(tenant_root.rglob("*.md")):
             try:
                 text = path.read_text(encoding="utf-8")
@@ -79,7 +79,7 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
             stats["nodes_written"] += 1
 
     # Pass 2: semantic edges from extractions + linked_entities
-    conn = sqlite.get_conn()
+    conn = control_plane.get_conn()
     rows = conn.execute(
         "SELECT e.event_id, COALESCE(e.tenant_id, x.tenant_id, ?) AS tenant_id, "
         "x.triplets, x.l0_abstract "
@@ -132,17 +132,23 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
             )
             stats["edges_written"] += 1
     neo4j.close()
+    close_control_plane = getattr(control_plane, "close", None)
+    if callable(close_control_plane):
+        close_control_plane()
     return stats
 
 
-def _tenant_roots(fs: FilesystemStore, sqlite: SqliteStore) -> list[tuple[str, Path]]:
+def _tenant_roots(
+    fs: FilesystemStore,
+    control_plane: ControlPlaneStoreType,
+) -> list[tuple[str, Path]]:
     """Return (tenant_id, root_path) pairs to rebuild.
 
     Modern stores use `{data_dir}/{tenant_id}/...`. If no tenant roots are
     present, treat the data directory as a legacy single-tenant root.
     """
     data_dir = Path(fs.data_dir)
-    tenant_ids = _known_tenant_ids(sqlite)
+    tenant_ids = _known_tenant_ids(control_plane)
     roots: list[tuple[str, Path]] = []
     for tenant_id in sorted(tenant_ids):
         root = data_dir / tenant_id
@@ -162,14 +168,9 @@ def _tenant_roots(fs: FilesystemStore, sqlite: SqliteStore) -> list[tuple[str, P
     return [(DEFAULT_TENANT_ID, data_dir)]
 
 
-def _known_tenant_ids(sqlite: SqliteStore) -> set[str]:
-    conn = sqlite.get_conn()
-    tables = {
-        row["name"]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table'"
-        ).fetchall()
-    }
+def _known_tenant_ids(control_plane: ControlPlaneStoreType) -> set[str]:
+    """Read tenant IDs portably from either supported control-plane backend."""
+    conn = control_plane.get_conn()
     tenant_ids = {DEFAULT_TENANT_ID}
     for table in (
         "tenants",
@@ -179,8 +180,6 @@ def _known_tenant_ids(sqlite: SqliteStore) -> set[str]:
         "fs_outbox",
         "consolidation_tasks",
     ):
-        if table not in tables:
-            continue
         try:
             rows = conn.execute(
                 f"SELECT DISTINCT tenant_id FROM {table} WHERE tenant_id IS NOT NULL"

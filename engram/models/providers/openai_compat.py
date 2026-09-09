@@ -40,6 +40,7 @@ except ImportError as err:  # pragma: no cover
 from engram.config import CoreModelConfig, FrontierLlmConfig
 from engram.models.core import CompletionResult, CoreModelError, CoreModelProvider
 from engram.models.frontier import FrontierLLMProvider, FrontierVerdict
+from engram.models.request_context import opencode_headers
 from engram.resilience import resilient
 
 log = logging.getLogger(__name__)
@@ -220,13 +221,17 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
     def _call_responses(
         self, *, system: str, user: str, max_tokens: int, temperature: float,
     ):
-        return self._client.responses.create(
-            model=self.cfg.model_path,
-            instructions=system,
-            input=user,
-            max_output_tokens=max_tokens,
-            temperature=temperature,
-        )
+        kwargs: dict[str, Any] = {
+            "model": self.cfg.model_path,
+            "instructions": system,
+            "input": user,
+            "max_output_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        headers = opencode_headers(self.cfg.api_base)
+        if headers:
+            kwargs["extra_headers"] = headers
+        return self._client.responses.create(**kwargs)
 
     def complete(
         self,
@@ -423,6 +428,9 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
         }
         if self.cfg.reasoning_effort is not None:
             kwargs["reasoning"] = {"effort": self.cfg.reasoning_effort}
+        headers = opencode_headers(getattr(self.cfg, "api_base", None))
+        if headers:
+            kwargs["extra_headers"] = headers
         return self._client.responses.create(**kwargs)
 
     def answer(

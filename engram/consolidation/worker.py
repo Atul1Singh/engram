@@ -23,6 +23,10 @@ from engram.storage.sqlite import SqliteStore
 log = logging.getLogger(__name__)
 
 
+class UnknownConsolidationTaskTypeError(ValueError):
+    """Raised when a queued task cannot be routed to a handler."""
+
+
 @dataclass
 class ConsolidationContext:
     cfg: EngramConfig
@@ -118,7 +122,9 @@ def _dispatch(ctx: ConsolidationContext, task: dict) -> None:
             core=ctx.core, embed=ctx.embed, cfg=ctx.cfg.consolidation,
         )
     else:
-        log.warning("unknown consolidation task type %r; marking complete", t)
+        raise UnknownConsolidationTaskTypeError(
+            f"unknown consolidation task type: {t}"
+        )
 
 
 def run_forever(ctx: ConsolidationContext, stop: threading.Event) -> None:

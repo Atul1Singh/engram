@@ -25,6 +25,7 @@ from engram import uri as uri_mod
 from engram.config import ConsolidationConfig
 from engram.models.core import CoreModelProvider
 from engram.models.embeddings import EmbeddingService
+from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.neo4j_store import Neo4jStore
 from engram.storage.sqlite import SqliteStore
@@ -88,7 +89,9 @@ def handle_consolidate_overview(
         path = fs.path_for(curi)
         abs_ = _file_abstract(path) if path.is_file() else _directory_summary(fs, curi)
         children_abstracts.append({"source_uri": curi, "abstract": abs_})
-    children_relations = _collect_relations(neo4j, children_uris)
+    children_relations = _collect_relations(
+        neo4j, children_uris, tenant_id=current_tenant_id()
+    )
 
     prompt = prompts.render(
         "overview",
@@ -97,10 +100,11 @@ def handle_consolidate_overview(
         children_relations=children_relations,
         overview_max_tokens=cfg.overview_max_tokens,
     )
-    result = core.complete(
-        system_prompt=prompt,
-        user_prompt="Return the overview as Markdown.",
-    )
+    with model_request_session(dir_uri):
+        result = core.complete(
+            system_prompt=prompt,
+            user_prompt="Return the overview as Markdown.",
+        )
     text: str
     if isinstance(result.output, dict) and "overview" in result.output:
         text = str(result.output["overview"])
@@ -133,9 +137,17 @@ def handle_propagate_overview(
     cfg: ConsolidationConfig,
 ) -> None:
     """Enqueue CONSOLIDATE_OVERVIEW for each ancestor up to the root, deduped."""
+    from engram.tenancy import current_tenant_id
+
+    tenant_id = current_tenant_id()
     ancestor = uri_mod.parent_uri(node_id)
     while ancestor is not None:
-        sqlite.enqueue_task(node_id=ancestor, task_type="CONSOLIDATE_OVERVIEW", priority=5)
+        sqlite.enqueue_task(
+            node_id=ancestor,
+            task_type="CONSOLIDATE_OVERVIEW",
+            priority=5,
+            tenant_id=tenant_id,
+        )
         ancestor = uri_mod.parent_uri(ancestor)
 
 
@@ -272,19 +284,19 @@ def handle_integrate(
     sqlite: SqliteStore,
     cfg: ConsolidationConfig,
 ) -> None:
-    """Mark an event as re-runnable so the next reconciliation pass re-indexes.
+    """Requeue affected events so indexing replays with revised extraction data.
 
     ATOMIZE/NORMALIZE/TEMPORALIZE mutate SQLite-side data; INTEGRATE reruns
-    step 6 (KG index update) for each affected event.
+    step 6 (KG index update) for each affected event. The store operation also
+    creates a new Temporal workflow generation when PostgreSQL is active.
     """
     event_ids = _event_ids_for(sqlite, node_id)
     for event_id in event_ids:
-        with sqlite.transaction() as conn:
-            conn.execute(
-                "UPDATE events SET status = 'GATED_STORE', processed_at = NULL "
-                "WHERE event_id = ?",
-                (event_id,),
-            )
+        # Prevent the ingest recovery fast-path from treating this as a
+        # step-7-only replay; normalized triplets must be indexed again.
+        if sqlite.get_fs_outbox(event_id) is not None:
+            sqlite.fs_outbox_mark(event_id, "WRITTEN")
+        sqlite.requeue_event(event_id, increment_retry=False)
 
 
 def handle_unmerge(
@@ -303,7 +315,9 @@ def handle_unmerge(
     request. Also enqueues overview + manifest regen for touched ancestors.
     """
     from engram.ingest.unmerge import unmerge as do_unmerge
+    from engram.tenancy import current_tenant_id
 
+    tenant_id = current_tenant_id()
     result = do_unmerge(
         fs=fs, neo4j=neo4j, sqlite=sqlite, core=core, embed=embed,
         merged_uri=node_id,
@@ -311,8 +325,18 @@ def handle_unmerge(
     for uri in [result.merged_uri, *result.split_uris]:
         parent = uri_mod.parent_uri(uri)
         if parent:
-            sqlite.enqueue_task(node_id=parent, task_type="CONSOLIDATE_OVERVIEW", priority=5)
-            sqlite.enqueue_task(node_id=parent, task_type="REGENERATE_MANIFEST", priority=5)
+            sqlite.enqueue_task(
+                node_id=parent,
+                task_type="CONSOLIDATE_OVERVIEW",
+                priority=5,
+                tenant_id=tenant_id,
+            )
+            sqlite.enqueue_task(
+                node_id=parent,
+                task_type="REGENERATE_MANIFEST",
+                priority=5,
+                tenant_id=tenant_id,
+            )
 
 
 # ----------------------------------------------------------------------
@@ -386,18 +410,25 @@ def _directory_summary(fs: FilesystemStore, dir_uri: str) -> str:
     return "(directory)"
 
 
-def _collect_relations(neo4j: Neo4jStore, uris: list[str]) -> list[dict]:
+def _collect_relations(
+    neo4j: Neo4jStore,
+    uris: list[str],
+    *,
+    tenant_id: str,
+) -> list[dict]:
     if not uris:
         return []
     relations: list[dict] = []
     for uri in uris:
         try:
             rows = neo4j.run_template(
-                "MATCH (n:Node {source_uri: $uri})-[r:RELATES_TO]->(m:Node) "
-                "WHERE r.status = 'ACTIVE' AND m.status = 'ACTIVE' "
+                "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $uri})"
+                "-[r:RELATES_TO]->(m:Node {tenant_id: $tenant_id}) "
+                "WHERE r.tenant_id = $tenant_id AND r.status = 'ACTIVE' "
+                "AND m.status = 'ACTIVE' "
                 "RETURN n.source_uri AS subject_uri, r.relation_label AS relation, "
                 "m.source_uri AS object_uri LIMIT 25",
-                {"uri": uri},
+                {"tenant_id": tenant_id, "uri": uri},
                 timeout_s=5,
             )
         except Exception:

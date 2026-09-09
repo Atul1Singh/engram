@@ -232,6 +232,28 @@ class SqliteStore:
                 params,
             )
 
+    def requeue_event(
+        self,
+        event_id: str,
+        *,
+        increment_retry: bool = True,
+    ) -> bool:
+        """Return an event to the legacy worker's claimable state.
+
+        PostgreSQL overrides this method to create a Temporal dispatch in the
+        same transaction as the state change. Keeping the operation on the
+        store prevents callers from accidentally updating an event without
+        arranging for a worker to process it.
+        """
+        retry_sql = "retry_count = retry_count + 1, " if increment_retry else ""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                f"UPDATE events SET status = 'RECEIVED', {retry_sql}"
+                "error_message = NULL, processed_at = NULL WHERE event_id = ?",
+                (event_id,),
+            )
+        return cursor.rowcount > 0
+
     def get_event(
         self, event_id: str, *, tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
@@ -390,6 +412,21 @@ class SqliteStore:
                 (event_id, tenant_id),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def save_linked_entities(
+        self,
+        rows: list[tuple[str, str, int, str | None, str | None]],
+    ) -> None:
+        """Persist resolved triplet endpoints idempotently."""
+        if not rows:
+            return
+        with self.transaction() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO linked_entities "
+                "(event_id, tenant_id, triplet_idx, subject_node_id, object_node_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
 
     # ------------------------------------------------------------------
     # Consolidation queue

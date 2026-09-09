@@ -16,6 +16,7 @@ from engram import frontmatter, prompts
 from engram import uri as uri_mod
 from engram.models.core import CoreModelProvider
 from engram.models.embeddings import EmbeddingService
+from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.memory_kg import InMemoryKnowledgeGraph
 from engram.storage.neo4j_store import Neo4jStore
@@ -181,10 +182,11 @@ def compact_session(
         turn_history=turn_history,
         compaction_budget=2000,
     )
-    result = core.complete(
-        system_prompt=prompt,
-        user_prompt="Return the compaction JSON.",
-    )
+    with model_request_session(state.session_id):
+        result = core.complete(
+            system_prompt=prompt,
+            user_prompt="Return the compaction JSON.",
+        )
     out = result.output if isinstance(result.output, dict) else {}
     compact_block = out.get("compacted") or ""
     key_facts = out.get("key_facts") or []
@@ -268,10 +270,11 @@ def _summarize_for_commit(
         compaction_budget=3000,
     )
     try:
-        result = core.complete(
-            system_prompt=prompt,
-            user_prompt="Return the final session summary JSON.",
-        )
+        with model_request_session(state.session_id):
+            result = core.complete(
+                system_prompt=prompt,
+                user_prompt="Return the final session summary JSON.",
+            )
         out = result.output if isinstance(result.output, dict) else {}
         return (
             str(out.get("compacted") or ""),

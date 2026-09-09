@@ -26,7 +26,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -143,13 +143,19 @@ class TenantRegistry:
     by the PG store's constructor.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
-        self._path = Path(db_path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: str | Path | Any) -> None:
+        # A ControlPlaneStore is used in production; accepting a path keeps
+        # SQLite-only development and existing callers backward compatible.
+        self._store = db_path if hasattr(db_path, "get_conn") else None
+        self._path = None if self._store is not None else Path(db_path)
+        if self._path is not None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
         self._tls = threading.local()
         self._init()
 
     def _conn(self) -> sqlite3.Connection:
+        if self._store is not None:
+            return self._store.get_conn()
         conn = getattr(self._tls, "conn", None)
         if conn is None:
             conn = sqlite3.connect(
@@ -163,7 +169,25 @@ class TenantRegistry:
             self._tls.conn = conn
         return conn
 
+    @contextmanager
+    def _transaction(self):
+        if self._store is not None:
+            with self._store.transaction() as conn:
+                yield conn
+            return
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
     def _init(self) -> None:
+        if self._store is not None:
+            # Control-plane bootstrap owns this schema for Postgres.
+            return
         self._conn().executescript(_REGISTRY_SCHEMA)
 
     # ------------------------------------------------------------------
@@ -196,9 +220,7 @@ class TenantRegistry:
         digest = hash_key(api_key)
         tenant.api_key_hashes.append(digest)
 
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO tenants (tenant_id, payload, updated_at) "
                 "VALUES (?, ?, datetime('now'))",
@@ -208,10 +230,6 @@ class TenantRegistry:
                 "INSERT INTO api_keys (key_hash, tenant_id) VALUES (?, ?)",
                 (digest, tenant.tenant_id),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         return tenant, api_key
 
     def get(self, tenant_id: str) -> Tenant | None:
@@ -243,18 +261,12 @@ class TenantRegistry:
         self._save(t)
 
     def _save(self, t: Tenant) -> None:
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction() as conn:
             conn.execute(
                 "UPDATE tenants SET payload = ?, updated_at = datetime('now') "
                 "WHERE tenant_id = ?",
                 (json.dumps(t.to_payload()), t.tenant_id),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
     # ------------------------------------------------------------------
     # API key CRUD
@@ -267,9 +279,7 @@ class TenantRegistry:
         api_key = generate_api_key()
         digest = hash_key(api_key)
         t.api_key_hashes.append(digest)
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction() as conn:
             conn.execute(
                 "UPDATE tenants SET payload = ?, updated_at = datetime('now') "
                 "WHERE tenant_id = ?",
@@ -279,10 +289,6 @@ class TenantRegistry:
                 "INSERT INTO api_keys (key_hash, tenant_id) VALUES (?, ?)",
                 (digest, tenant_id),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         return api_key
 
     def revoke_key(self, tenant_id: str, key_hash: str) -> bool:
@@ -292,9 +298,7 @@ class TenantRegistry:
         if key_hash not in t.api_key_hashes:
             return False
         t.api_key_hashes.remove(key_hash)
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction() as conn:
             conn.execute(
                 "UPDATE tenants SET payload = ?, updated_at = datetime('now') "
                 "WHERE tenant_id = ?",
@@ -304,10 +308,6 @@ class TenantRegistry:
                 "DELETE FROM api_keys WHERE key_hash = ? AND tenant_id = ?",
                 (key_hash, tenant_id),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         return True
 
     def resolve_key(self, api_key: str) -> Tenant | None:
@@ -347,8 +347,8 @@ class TenantRegistry:
                     self._save(existing)
                     conn = self._conn()
                     conn.execute(
-                        "INSERT OR IGNORE INTO api_keys (key_hash, tenant_id) "
-                        "VALUES (?, ?)",
+                        "INSERT INTO api_keys (key_hash, tenant_id) VALUES (?, ?) "
+                        "ON CONFLICT(key_hash) DO NOTHING",
                         (digest, DEFAULT_TENANT_ID),
                     )
             return existing
@@ -361,9 +361,7 @@ class TenantRegistry:
         )
         if legacy_api_key:
             tenant.api_key_hashes.append(hash_key(legacy_api_key))
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO tenants (tenant_id, payload, updated_at) "
                 "VALUES (?, ?, datetime('now'))",
@@ -374,10 +372,6 @@ class TenantRegistry:
                     "INSERT INTO api_keys (key_hash, tenant_id) VALUES (?, ?)",
                     (hash_key(legacy_api_key), DEFAULT_TENANT_ID),
                 )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         return tenant
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,7 @@ from engram.frontmatter import FrontmatterError
 from engram.models.core import CoreModelError, CoreModelProvider
 from engram.models.embeddings import EmbeddingService
 from engram.models.frontier import FrontierLLMProvider, FrontierVerdict
+from engram.models.request_context import model_request_session
 from engram.resilience import CircuitOpenError
 from engram.retrieval.l0_gate import AlwaysClass0Classifier, L0Classifier, run_l0_gate
 from engram.retrieval.templates import TemplateError, run_template
@@ -99,6 +101,32 @@ class OrchestratorContext:
 # ----------------------------------------------------------------------
 
 def run_query(
+    ctx: OrchestratorContext,
+    *,
+    session_id: str | None,
+    query: str,
+    session_context: str | None = None,
+    max_depth: str | None = None,
+    max_reentries: int | None = None,
+    on_step: Callable[[dict[str, Any]], None] | None = None,
+) -> QueryResult:
+    # OpenCode Go requires one stable session header across all planning and
+    # answer-generation calls for this chat.  Stateless API callers still get
+    # a request-local stable identifier for the duration of this cascade.
+    scoped_session_id = session_id or f"query-{uuid.uuid4().hex}"
+    with model_request_session(scoped_session_id):
+        return _run_query(
+            ctx,
+            session_id=session_id,
+            query=query,
+            session_context=session_context,
+            max_depth=max_depth,
+            max_reentries=max_reentries,
+            on_step=on_step,
+        )
+
+
+def _run_query(
     ctx: OrchestratorContext,
     *,
     session_id: str | None,

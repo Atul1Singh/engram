@@ -451,8 +451,8 @@ def _parse_python(builder: _Builder, file_uri: str, path: str, content: str) -> 
                 current_symbol, _python_expr_name(node.func), "CALLS", path, node.lineno,
                 getattr(node, "end_lineno", node.lineno),
             )
-        for child in ast.iter_child_nodes(node):
-            visit(child, current_symbol, current_class)
+        for child_node in ast.iter_child_nodes(node):
+            visit(child_node, current_symbol, current_class)
 
     visit(tree)
 
@@ -562,7 +562,8 @@ def _tree_sitter_parser(suffix: str) -> Any:
         return Parser(language)
     except TypeError:  # Tree-sitter < 0.22 compatibility
         parser = Parser()
-        parser.set_language(language)
+        legacy_parser: Any = parser
+        legacy_parser.set_language(language)
         return parser
 
 

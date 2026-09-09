@@ -33,6 +33,7 @@ from engram.ingest.conflict import apply_decision, classify
 from engram.ingest.entity_linker import resolve as entity_resolve
 from engram.models.core import CoreModelError, CoreModelProvider
 from engram.models.embeddings import EmbeddingService
+from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.sqlite import SqliteStore
 from engram.tenancy import (
@@ -61,8 +62,57 @@ def process_event(ctx: IngestContext, event_id: str) -> str:
     event = ctx.sqlite.get_event(event_id)
     if event is None:
         raise RuntimeError(f"unknown event_id: {event_id}")
-    if event["status"] in {"INDEXED", "COMPLETE", "GATED_SKIP"}:
+    if event["status"] in {"COMPLETE", "GATED_SKIP"}:
         return event["status"]
+
+    with model_request_session(event.get("session_id") or event_id):
+        event_tenant = event.get("tenant_id") or DEFAULT_TENANT_ID
+        set_current_tenant(
+            Tenant(
+                tenant_id=event_tenant,
+                display_name=event_tenant,
+                api_key_hashes=[],
+                quotas=TenantQuotas(),
+                status="ACTIVE",
+            )
+        )
+        outbox = ctx.sqlite.get_fs_outbox(event_id, tenant_id=event_tenant)
+        if event["status"] == "INDEXED" or (
+            event["status"] in {"RECEIVED", "PROCESSING"}
+            and outbox is not None
+            and outbox.get("state") == "INDEXED"
+        ):
+            return _finish_indexed_event(ctx, event_id, event_tenant, outbox)
+        return _process_event(ctx, event_id, event)
+
+
+def _finish_indexed_event(
+    ctx: IngestContext,
+    event_id: str,
+    tenant_id: str,
+    outbox: dict[str, Any] | None,
+) -> str:
+    """Resume an event that crashed between graph indexing and step 7."""
+    if outbox is None or not outbox.get("source_uri"):
+        raise RuntimeError(f"indexed event {event_id} has no filesystem outbox row")
+    rows = ctx.sqlite.get_conn().execute(
+        "SELECT subject_node_id, object_node_id FROM linked_entities "
+        "WHERE event_id = ? AND tenant_id = ?",
+        (event_id, tenant_id),
+    ).fetchall()
+    entity_uris = {
+        str(uri)
+        for row in rows
+        for uri in (row["subject_node_id"], row["object_node_id"])
+        if uri
+    }
+    _enqueue_consolidation(ctx, str(outbox["source_uri"]), sorted(entity_uris))
+    ctx.sqlite.set_event_status(event_id, "COMPLETE", tenant_id=tenant_id)
+    return "COMPLETE"
+
+
+def _process_event(ctx: IngestContext, event_id: str, event: dict[str, Any]) -> str:
+    """Process an event after its model-request session has been bound."""
 
     # Pin the ambient tenant context for every downstream call.
     event_tenant = event.get("tenant_id") or DEFAULT_TENANT_ID
@@ -348,13 +398,7 @@ def _record_linked_entities(
         )
     if not rows:
         return
-    with ctx.sqlite.transaction() as conn:
-        conn.executemany(
-            "INSERT OR REPLACE INTO linked_entities "
-            "(event_id, tenant_id, triplet_idx, subject_node_id, object_node_id) "
-            "VALUES (?, ?, ?, ?, ?)",
-            rows,
-        )
+    ctx.sqlite.save_linked_entities(rows)
 
 
 def _index_neo4j(

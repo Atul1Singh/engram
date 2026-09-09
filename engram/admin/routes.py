@@ -7,7 +7,6 @@ from typing import Annotated, Literal
 
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     File,
     Form,
     HTTPException,
@@ -473,13 +472,12 @@ async def admin_retry_bulk_event(request: Request, job_id: str, event_id: str):
 async def admin_chat_completions(
     request: Request,
     req: schemas.ChatCompletionRequest,
-    background: BackgroundTasks,
 ):
     verify_ui_auth(request)
     _bind_default_tenant()
     from engram.api.routes.chat import chat_completions
 
-    return chat_completions(req, background)
+    return chat_completions(req)
 
 
 @admin_router.get("/admin/api/kg/graph")

@@ -12,7 +12,7 @@ import queue
 import threading
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, HTTPException
 from starlette.responses import StreamingResponse
 
 from engram.api.auth import AuthDep
@@ -111,7 +111,7 @@ def _sse_chat_stream_realtime(
     cascade progresses, then streams the answer deltas.
 
     If *result_box* is provided, the final QueryResult is placed in
-    result_box[0] so the caller can schedule post-stream work.
+    result_box[0] so the caller can durably commit the completed turn.
     """
     q: queue.Queue = queue.Queue()
 
@@ -191,7 +191,6 @@ def _sse_chat_stream_realtime(
 @router.post("/chat/completions", response_model=ChatCompletionResponse, status_code=200)
 def chat_completions(
     req: ChatCompletionRequest,
-    background: BackgroundTasks,
 ) -> ChatCompletionResponse | StreamingResponse:
     state = get_state()
     tenant_id = current_tenant_id()
@@ -225,8 +224,15 @@ def chat_completions(
             log.exception("query failed")
             raise HTTPException(status_code=500, detail=f"query failed: {err}") from err
 
-        background.add_task(
-            _append_turn_and_record, state, session.session_id, query, result.answer, tenant_id
+        # Commit the session turn and event/outbox transaction before returning
+        # the response. Postgres then dispatches the durable Temporal ingest
+        # workflow; there is no process-local BackgroundTask loss window.
+        _append_turn_and_record(
+            state,
+            session.session_id,
+            query,
+            result.answer,
+            tenant_id,
         )
 
         return ChatCompletionResponse(
@@ -250,27 +256,25 @@ def chat_completions(
             )
         except Exception:
             return
-
-    from starlette.background import BackgroundTask
-
-    def _ingest() -> None:
-        if not _result_box:
-            return
-        try:
-            _append_turn_and_record(
-                _state,
-                _session.session_id,
-                _req.messages[-1].content,
-                _result_box[0].answer,
-                _tenant_id,
-            )
-        except Exception:
-            log.exception("post-stream ingest failed for session %s", _session.session_id)
+        finally:
+            if _result_box:
+                try:
+                    _append_turn_and_record(
+                        _state,
+                        _session.session_id,
+                        _req.messages[-1].content,
+                        _result_box[0].answer,
+                        _tenant_id,
+                    )
+                except Exception:
+                    log.exception(
+                        "stream ingest commit failed for session %s",
+                        _session.session_id,
+                    )
 
     return StreamingResponse(
         _stream_and_ingest(),
         media_type="text/event-stream",
-        background=BackgroundTask(_ingest),
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",

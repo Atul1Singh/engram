@@ -19,9 +19,11 @@ from engram.models.embeddings import EmbeddingService
 from engram.models.frontier import FrontierLLMProvider
 from engram.models.providers import build_providers
 from engram.retrieval.orchestrator import OrchestratorContext
+from engram.storage import build_control_plane_store
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.memory_kg import InMemoryKnowledgeGraph
 from engram.storage.neo4j_store import Neo4jStore
+from engram.storage.postgres import PostgresStore
 from engram.storage.redis_cache import SessionCache
 from engram.storage.sqlite import SqliteStore
 from engram.tenancy import TenantRegistry
@@ -30,7 +32,9 @@ from engram.tenancy import TenantRegistry
 @dataclass
 class AppState:
     cfg: EngramConfig
-    sqlite: SqliteStore
+    # Kept as ``sqlite`` temporarily for API/test compatibility.  The value is
+    # a ControlPlaneStore and is Postgres in production.
+    sqlite: SqliteStore | PostgresStore
     fs: FilesystemStore
     neo4j: Neo4jStore | InMemoryKnowledgeGraph
     session_cache: SessionCache
@@ -49,7 +53,8 @@ _state: AppState | None = None
 
 def build_state(cfg: EngramConfig | None = None) -> AppState:
     cfg = cfg or get_config()
-    sqlite = SqliteStore(cfg.event_ledger.path)
+    sqlite: SqliteStore | PostgresStore
+    sqlite = build_control_plane_store(cfg)
     fs = FilesystemStore(cfg.filesystem.data_dir, create_dirs=cfg.filesystem.create_dirs)
     if cfg.knowledge_graph.backend == "memory":
         neo4j: Neo4jStore | InMemoryKnowledgeGraph = InMemoryKnowledgeGraph()
@@ -66,9 +71,11 @@ def build_state(cfg: EngramConfig | None = None) -> AppState:
     overview_cache = OverviewCache(build_cache(redis_url, namespace="overviews"))
     embed = EmbeddingService.get(cfg.gating, cache=embed_cache)
 
-    tenant_registry = TenantRegistry(cfg.event_ledger.path)
+    registry_source = sqlite if cfg.event_ledger.backend == "postgres" else cfg.event_ledger.path
+    tenant_registry = TenantRegistry(registry_source)
     tenant_registry.ensure_default(legacy_api_key=cfg.api.api_key)
-    audit = AuditLog(cfg.event_ledger.path)
+    audit_source = sqlite if cfg.event_ledger.backend == "postgres" else cfg.event_ledger.path
+    audit = AuditLog(audit_source)
     return AppState(
         cfg=cfg,
         sqlite=sqlite,
@@ -98,6 +105,8 @@ def reset_state() -> None:
     with _lock:
         if _state is not None:
             _state.neo4j.close()
+            if isinstance(_state.sqlite, PostgresStore):
+                _state.sqlite.close()
         _state = None
 
 

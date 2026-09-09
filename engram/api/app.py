@@ -105,7 +105,12 @@ async def _lifespan(app: FastAPI):
         else None
     )
 
-    if state.cfg.consolidation.poll_interval_seconds > 0:
+    # Production Temporal deployments keep all durable work out of API
+    # processes.  The legacy workers remain available behind this flag for
+    # local SQLite development and a controlled rollback path.
+    legacy_workers = not state.cfg.temporal.enabled
+
+    if legacy_workers and state.cfg.consolidation.poll_interval_seconds > 0:
         cons_ctx = ConsolidationContext(
             cfg=state.cfg, sqlite=state.sqlite, fs=state.fs, neo4j=state.neo4j,
             core=state.core, embed=state.embed,
@@ -114,20 +119,23 @@ async def _lifespan(app: FastAPI):
         _cons_handle = start_consolidation(cons_ctx, redis_url=redis_url)
         log.info("consolidation worker started (leased=%s)", bool(redis_url))
 
-    if state.cfg.event_ledger.reconciliation_interval_seconds > 0:
+    if legacy_workers and state.cfg.event_ledger.reconciliation_interval_seconds > 0:
         rec_ctx = ReconciliationContext(
             cfg=state.cfg, sqlite=state.sqlite, neo4j=state.neo4j,
         )
         _recon_handle = start_reconciliation(rec_ctx, redis_url=redis_url)
         log.info("reconciliation worker started (leased=%s)", bool(redis_url))
 
-    _ingest_worker = start_durable_ingest(
-        cfg=state.cfg, sqlite=state.sqlite, fs=state.fs, neo4j=state.neo4j,
-        core=state.core, embed=state.embed,
-        max_concurrent=state.cfg.consolidation.max_concurrent_tasks,
-        poll_interval_seconds=1.0,
-    )
-    log.info("durable ingest worker started")
+    if legacy_workers:
+        _ingest_worker = start_durable_ingest(
+            cfg=state.cfg, sqlite=state.sqlite, fs=state.fs, neo4j=state.neo4j,
+            core=state.core, embed=state.embed,
+            max_concurrent=state.cfg.consolidation.max_concurrent_tasks,
+            poll_interval_seconds=1.0,
+        )
+        log.info("legacy durable ingest worker started")
+    else:
+        log.info("Temporal orchestration enabled; API background workers disabled")
 
     try:
         yield
@@ -248,7 +256,7 @@ def readyz() -> JSONResponse:
             {"status": "not_ready", "reason": str(err)[:500]}, status_code=503
         )
     components = {
-        "sqlite": True,  # get_state() succeeded → SQLite is writable
+        "control_plane": _control_plane_ready(state),
         "neo4j": state.neo4j.ping(),
         "redis": state.session_cache.ping(),
         "filesystem": state.fs.data_dir.exists(),
@@ -275,12 +283,20 @@ def health() -> schemas.HealthResponse:
         return schemas.HealthResponse(
             status="unavailable", components={"startup": False}
         )
-    components["sqlite"] = True
+    components["control_plane"] = _control_plane_ready(state)
     components["neo4j"] = state.neo4j.ping()
     components["redis"] = state.session_cache.ping()
     components["filesystem"] = state.fs.data_dir.exists()
     overall = "healthy" if all(components.values()) else "degraded"
     return schemas.HealthResponse(status=overall, components=components)
+
+
+def _control_plane_ready(state: AppState) -> bool:
+    """Check the configured SQLite/PostgreSQL control plane with a cheap query."""
+    try:
+        return state.sqlite.get_conn().execute("SELECT 1").fetchone() is not None
+    except Exception:
+        return False
 
 
 @app.get("/api/v1/config", response_model=schemas.ConfigResponse, dependencies=[AuthDep])
@@ -308,11 +324,10 @@ def get_config_endpoint() -> schemas.ConfigResponse:
     "/api/v1/ingest", response_model=schemas.IngestResponse, dependencies=[AuthDep]
 )
 def ingest(req: schemas.IngestRequest) -> JSONResponse:
-    """Durable ingest: the only synchronous work is the SQLite INSERT.
+    """Durable ingest: synchronously commit to the configured control plane.
 
-    Downstream processing runs on the durable ingest worker which polls
-    the event ledger. If this process crashes after the INSERT, the worker
-    (this or a replacement) picks the event up on its next poll.
+    Production creates the PostgreSQL event and Temporal dispatch outbox in
+    one transaction. SQLite development uses the legacy durable poller.
     """
     from engram.tenancy import current_tenant_id
     state = get_state()

@@ -48,13 +48,17 @@ class AuditLog:
     for compliance retention.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
-        self._path = Path(db_path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: str | Path | Any) -> None:
+        self._store = db_path if hasattr(db_path, "get_conn") else None
+        self._path = None if self._store is not None else Path(db_path)
+        if self._path is not None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
         self._tls = threading.local()
         self._init()
 
     def _conn(self) -> sqlite3.Connection:
+        if self._store is not None:
+            return self._store.get_conn()
         conn = getattr(self._tls, "conn", None)
         if conn is None:
             conn = sqlite3.connect(
@@ -68,6 +72,8 @@ class AuditLog:
         return conn
 
     def _init(self) -> None:
+        if self._store is not None:
+            return
         self._conn().executescript(_SCHEMA)
 
     def record(
@@ -113,11 +119,18 @@ class AuditLog:
 
     def prune(self, *, retention_days: int) -> int:
         """Delete rows older than `retention_days`. Returns rows affected."""
-        cursor = self._conn().execute(
-            "DELETE FROM audit_log "
-            "WHERE julianday('now') - julianday(ts) > ?",
-            (retention_days,),
-        )
+        if self._store is not None:
+            cursor = self._conn().execute(
+                "DELETE FROM audit_log WHERE ts < "
+                "CURRENT_TIMESTAMP - (? * INTERVAL '1 day')",
+                (retention_days,),
+            )
+        else:
+            cursor = self._conn().execute(
+                "DELETE FROM audit_log "
+                "WHERE julianday('now') - julianday(ts) > ?",
+                (retention_days,),
+            )
         return cursor.rowcount or 0
 
 

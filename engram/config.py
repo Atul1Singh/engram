@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _ENV_REF = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 
@@ -100,9 +100,45 @@ class KnowledgeGraphConfig(BaseModel):
 
 
 class EventLedgerConfig(BaseModel):
-    backend: Literal["sqlite"] = "sqlite"
+    """The durable control plane.
+
+    SQLite remains useful for tests and one-process development.  Production
+    deployments must use Postgres; Temporal does not make a shared SQLite
+    volume safe for multi-container writers.
+    """
+
+    backend: Literal["sqlite", "postgres"] = "sqlite"
     path: str = "./data/event_ledger.db"
+    dsn: str | None = None
     reconciliation_interval_seconds: int = 60
+    # Recovery checks must be frequent, but the Neo4j-wide stale-directory
+    # scan is intentionally a maintenance job and must not run every pass.
+    stale_overview_scan_interval_seconds: int = Field(default=86_400, ge=60)
+
+    @model_validator(mode="after")
+    def _postgres_dsn_required(self):
+        if self.backend == "postgres" and not self.dsn:
+            raise ValueError("event_ledger.dsn is required when backend is postgres")
+        return self
+
+
+class TemporalConfig(BaseModel):
+    """Temporal connection and worker settings.
+
+    Workflow inputs intentionally contain identifiers only.  Conversation
+    payloads remain in the control-plane database, not Temporal history.
+    """
+
+    enabled: bool = False
+    address: str = "temporal:7233"
+    namespace: str = "engram-prod"
+    ingest_task_queue: str = "engram-ingest"
+    consolidation_task_queue: str = "engram-consolidation"
+    maintenance_task_queue: str = "engram-maintenance"
+    worker_concurrency: int = Field(default=4, ge=1, le=64)
+    maintenance_worker_concurrency: int = Field(default=1, ge=1, le=8)
+    dispatch_interval_seconds: float = Field(default=1.0, gt=0, le=60)
+    history_retention_days: int = Field(default=14, ge=1, le=90)
 
 
 class ConsolidationConfig(BaseModel):
@@ -135,6 +171,7 @@ class DecayConfig(BaseModel):
         "personal_conversation"
     )
     schedule: str = "0 3 * * *"
+    schedule_timezone: str = "UTC"
     dormant_floor: float = 0.05
 
 
@@ -152,6 +189,7 @@ class EngramConfig(BaseModel):
     filesystem: FilesystemConfig = Field(default_factory=FilesystemConfig)
     knowledge_graph: KnowledgeGraphConfig = Field(default_factory=KnowledgeGraphConfig)
     event_ledger: EventLedgerConfig = Field(default_factory=EventLedgerConfig)
+    temporal: TemporalConfig = Field(default_factory=TemporalConfig)
     consolidation: ConsolidationConfig = Field(default_factory=ConsolidationConfig)
     session_cache: SessionCacheConfig = Field(default_factory=SessionCacheConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
@@ -164,6 +202,15 @@ class EngramConfig(BaseModel):
         if not v.api_key:
             raise ValueError("api.api_key is required (set ENGRAM_API_KEY)")
         return v
+
+    @model_validator(mode="after")
+    def _temporal_requires_postgres(self):
+        if self.temporal.enabled and self.event_ledger.backend != "postgres":
+            raise ValueError(
+                "temporal.enabled requires event_ledger.backend=postgres; "
+                "Temporal workers cannot coordinate through SQLite"
+            )
+        return self
 
 
 _PLACEHOLDER_TOKENS = (
