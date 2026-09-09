@@ -12,8 +12,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 REQUIRED = (
-    "ENGRAM_API_KEY", "ENGRAM_ADMIN_KEY", "NEO4J_ADMIN_PASSWORD",
-    "POSTGRES_PASSWORD", "ENGRAM_DB_PASSWORD", "TEMPORAL_DB_PASSWORD", "ENGRAM_DATABASE_URL",
+    "ENGRAM_API_KEY",
+    "ENGRAM_ADMIN_KEY",
+    "NEO4J_ADMIN_PASSWORD",
+    "POSTGRES_PASSWORD",
+    "ENGRAM_DB_PASSWORD",
+    "TEMPORAL_DB_PASSWORD",
+    "ENGRAM_DATABASE_URL",
     "ENGRAM_IMAGE_TAG",
 )
 MODEL_PROVIDER_KEYS = ("OPENCODE_GO_API_KEY", "OLLAMA_API_KEY")
@@ -99,11 +104,16 @@ def main(argv: list[str] | None = None) -> int:
         errors.append(
             "missing model-provider credential: set OPENCODE_GO_API_KEY or OLLAMA_API_KEY"
         )
-    if shutil.disk_usage(".").free < 40 * 1024 ** 3:
+    if shutil.disk_usage(".").free < 40 * 1024**3:
         errors.append("less than 40 GiB free disk space")
     try:
-        subprocess.run(["docker", "info"], check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=10)
+        subprocess.run(
+            ["docker", "info"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
     except (OSError, subprocess.SubprocessError):
         errors.append("Docker daemon is unavailable to the current user")
     if errors:

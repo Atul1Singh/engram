@@ -56,7 +56,9 @@ class FrontierLLMProvider(ABC):
         backend supports it.
         """
         verdict = self.answer(
-            system_prompt=system_prompt, msc=msc, user_query=user_query,
+            system_prompt=system_prompt,
+            msc=msc,
+            user_query=user_query,
             allow_need_more=False,
         )
         yield verdict.answer or ""

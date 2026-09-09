@@ -33,9 +33,7 @@ from typing import Any
 try:
     import openai
 except ImportError as err:  # pragma: no cover
-    raise SystemExit(
-        "`openai` package is not installed. Run `pip install openai`."
-    ) from err
+    raise SystemExit("`openai` package is not installed. Run `pip install openai`.") from err
 
 from engram.config import CoreModelConfig, FrontierLlmConfig
 from engram.models.core import CompletionResult, CoreModelError, CoreModelProvider
@@ -103,9 +101,9 @@ class OpenAICompatCoreProvider(CoreModelProvider):
         self.cfg = cfg
         self._client = openai.OpenAI(
             api_key=cfg.api_key,
-            base_url=cfg.api_base,        # None → api.openai.com/v1
+            base_url=cfg.api_base,  # None → api.openai.com/v1
             timeout=cfg.timeout_seconds,
-            max_retries=0,                 # we handle retries via @resilient
+            max_retries=0,  # we handle retries via @resilient
         )
         self._use_json_mode = _supports_json_mode(cfg.api_base)
         # Per-provider breaker key so one backend outage does not open another.
@@ -114,19 +112,27 @@ class OpenAICompatCoreProvider(CoreModelProvider):
 
     @resilient(
         breaker="openai_compat_core",
-        failure_threshold=5, cool_down=30.0, max_attempts=3,
-        initial_delay=0.5, max_delay=8.0,
+        failure_threshold=5,
+        cool_down=30.0,
+        max_attempts=3,
+        initial_delay=0.5,
+        max_delay=8.0,
         retry_on=_RETRYABLE,
         log_context="openai_compat_core.complete",
     )
     def _call_chat(
-        self, *, system: str, user: str, max_tokens: int, temperature: float,
+        self,
+        *,
+        system: str,
+        user: str,
+        max_tokens: int,
+        temperature: float,
     ):
         kwargs: dict[str, Any] = {
             "model": self.cfg.model_path,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user",   "content": user},
+                {"role": "user", "content": user},
             ],
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -156,7 +162,8 @@ class OpenAICompatCoreProvider(CoreModelProvider):
         started = time.perf_counter()
         try:
             resp = self._call_chat(
-                system=sys_text, user=user_prompt,
+                system=sys_text,
+                user=user_prompt,
                 max_tokens=effective_max_tokens,
                 temperature=effective_temperature,
             )
@@ -175,7 +182,8 @@ class OpenAICompatCoreProvider(CoreModelProvider):
                 "Respond with ONLY the JSON object, no prose or fences."
             )
             resp = self._call_chat(
-                system=sys_text, user=retry_user,
+                system=sys_text,
+                user=retry_user,
                 max_tokens=effective_max_tokens,
                 temperature=effective_temperature,
             )
@@ -213,13 +221,21 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
 
     @resilient(
         breaker="openai_responses_core",
-        failure_threshold=5, cool_down=30.0, max_attempts=3,
-        initial_delay=0.5, max_delay=8.0,
+        failure_threshold=5,
+        cool_down=30.0,
+        max_attempts=3,
+        initial_delay=0.5,
+        max_delay=8.0,
         retry_on=_RETRYABLE,
         log_context="openai_responses_core.complete",
     )
     def _call_responses(
-        self, *, system: str, user: str, max_tokens: int, temperature: float,
+        self,
+        *,
+        system: str,
+        user: str,
+        max_tokens: int,
+        temperature: float,
     ):
         kwargs: dict[str, Any] = {
             "model": self.cfg.model_path,
@@ -265,8 +281,10 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
             log.info("openai_responses_core: malformed JSON, retrying with correction")
             resp = self._call_responses(
                 system=sys_text,
-                user=(f"{user_prompt}\n\nYour previous response was not valid JSON. "
-                      "Respond with ONLY the JSON object, no prose or fences."),
+                user=(
+                    f"{user_prompt}\n\nYour previous response was not valid JSON. "
+                    "Respond with ONLY the JSON object, no prose or fences."
+                ),
                 max_tokens=effective_max_tokens,
                 temperature=effective_temperature,
             )
@@ -301,8 +319,11 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
 
     @resilient(
         breaker="openai_compat_frontier",
-        failure_threshold=5, cool_down=30.0, max_attempts=3,
-        initial_delay=0.5, max_delay=8.0,
+        failure_threshold=5,
+        cool_down=30.0,
+        max_attempts=3,
+        initial_delay=0.5,
+        max_delay=8.0,
         retry_on=_RETRYABLE,
         log_context="openai_compat_frontier.answer",
     )
@@ -311,7 +332,7 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
             "model": self.cfg.model_path,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user",   "content": user},
+                {"role": "user", "content": user},
             ],
             "max_tokens": self.cfg.max_tokens,
             "temperature": self.cfg.temperature,
@@ -333,7 +354,7 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
             system_text += (
                 "\n\nThis is the final call. You MUST emit ANSWER with a best-effort "
                 "answer even if context is incomplete."
-        )
+            )
         user_text = f"<msc>\n{msc}\n</msc>\n\n<user_query>\n{user_query}\n</user_query>"
         started = time.perf_counter()
         try:
@@ -365,7 +386,11 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
         )
 
     def stream_answer(  # type: ignore[override]
-        self, *, system_prompt: str, msc: str, user_query: str,
+        self,
+        *,
+        system_prompt: str,
+        msc: str,
+        user_query: str,
     ) -> Iterator[str]:
         """Stream the final ANSWER. Only call after a buffered verdict=ANSWER."""
         system_text = (
@@ -377,7 +402,7 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
             model=self.cfg.model_path,
             messages=[
                 {"role": "system", "content": system_text},
-                {"role": "user",   "content": user_text},
+                {"role": "user", "content": user_text},
             ],
             max_tokens=self.cfg.max_tokens,
             temperature=self.cfg.temperature,
@@ -413,8 +438,11 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
 
     @resilient(
         breaker="openai_responses_frontier",
-        failure_threshold=5, cool_down=30.0, max_attempts=3,
-        initial_delay=0.5, max_delay=8.0,
+        failure_threshold=5,
+        cool_down=30.0,
+        max_attempts=3,
+        initial_delay=0.5,
+        max_delay=8.0,
         retry_on=_RETRYABLE,
         log_context="openai_responses_frontier.answer",
     )

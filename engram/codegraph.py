@@ -397,7 +397,9 @@ def attach_embeddings(graph: CodeProjectGraph, embed: Any) -> None:
 def _parse_python(builder: _Builder, file_uri: str, path: str, content: str) -> None:
     tree = ast.parse(content, filename=path)
 
-    def visit(node: ast.AST, current_symbol: str | None = None, current_class: str | None = None) -> None:
+    def visit(
+        node: ast.AST, current_symbol: str | None = None, current_class: str | None = None
+    ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             node_type = "METHOD" if current_class else "FUNCTION"
             symbol = builder.add_symbol(
@@ -426,7 +428,11 @@ def _parse_python(builder: _Builder, file_uri: str, path: str, content: str) -> 
             )
             for base in node.bases:
                 builder.add_pending(
-                    symbol, _python_expr_name(base), "EXTENDS", path, node.lineno,
+                    symbol,
+                    _python_expr_name(base),
+                    "EXTENDS",
+                    path,
+                    node.lineno,
                     getattr(node, "end_lineno", node.lineno),
                 )
             for child in node.body:
@@ -435,20 +441,38 @@ def _parse_python(builder: _Builder, file_uri: str, path: str, content: str) -> 
         if isinstance(node, ast.Import):
             for alias in node.names:
                 target = _resolve_python_import(alias.name, path, builder.file_uris)
-                builder.add_pending(file_uri, alias.name, "IMPORTS", path, node.lineno,
-                                    getattr(node, "end_lineno", node.lineno), preferred_uri=target)
+                builder.add_pending(
+                    file_uri,
+                    alias.name,
+                    "IMPORTS",
+                    path,
+                    node.lineno,
+                    getattr(node, "end_lineno", node.lineno),
+                    preferred_uri=target,
+                )
             return
         if isinstance(node, ast.ImportFrom):
             module = ("." * node.level) + (node.module or "")
             for alias in node.names:
                 reference = f"{module}.{alias.name}".strip(".") or alias.name
                 target = _resolve_python_import(module, path, builder.file_uris)
-                builder.add_pending(file_uri, reference, "IMPORTS", path, node.lineno,
-                                    getattr(node, "end_lineno", node.lineno), preferred_uri=target)
+                builder.add_pending(
+                    file_uri,
+                    reference,
+                    "IMPORTS",
+                    path,
+                    node.lineno,
+                    getattr(node, "end_lineno", node.lineno),
+                    preferred_uri=target,
+                )
             return
         if isinstance(node, ast.Call) and current_symbol:
             builder.add_pending(
-                current_symbol, _python_expr_name(node.func), "CALLS", path, node.lineno,
+                current_symbol,
+                _python_expr_name(node.func),
+                "CALLS",
+                path,
+                node.lineno,
                 getattr(node, "end_lineno", node.lineno),
             )
         for child_node in ast.iter_child_nodes(node):
@@ -458,7 +482,11 @@ def _parse_python(builder: _Builder, file_uri: str, path: str, content: str) -> 
 
 
 def _parse_tree_sitter(
-    builder: _Builder, file_uri: str, path: str, content: str, suffix: str,
+    builder: _Builder,
+    file_uri: str,
+    path: str,
+    content: str,
+    suffix: str,
 ) -> None:
     parser = _tree_sitter_parser(suffix)
     raw = content.encode("utf-8")
@@ -469,40 +497,66 @@ def _parse_tree_sitter(
     def text(node: Any | None) -> str:
         return (node.text.decode("utf-8") if node is not None else "").strip()
 
-    def visit(node: Any, current_symbol: str | None = None, current_class: str | None = None) -> None:
+    def visit(
+        node: Any, current_symbol: str | None = None, current_class: str | None = None
+    ) -> None:
         kind = node.type
         if kind == "import_statement":
             match = re.search(r"(?:from\s+)?[\"']([^\"']+)[\"']", text(node))
             if match:
                 reference = match.group(1)
                 target = _resolve_js_import(reference, path, builder.file_uris)
-                builder.add_pending(file_uri, reference, "IMPORTS", path, node.start_point[0] + 1,
-                                    node.end_point[0] + 1, preferred_uri=target)
+                builder.add_pending(
+                    file_uri,
+                    reference,
+                    "IMPORTS",
+                    path,
+                    node.start_point[0] + 1,
+                    node.end_point[0] + 1,
+                    preferred_uri=target,
+                )
             return
         if kind == "class_declaration":
             name = text(node.child_by_field_name("name")) or "AnonymousClass"
             symbol = builder.add_symbol(
-                file_uri=file_uri, parent_uri=None, name=name, node_type="CLASS", path=path,
-                line_start=node.start_point[0] + 1, line_end=node.end_point[0] + 1,
+                file_uri=file_uri,
+                parent_uri=None,
+                name=name,
+                node_type="CLASS",
+                path=path,
+                line_start=node.start_point[0] + 1,
+                line_end=node.end_point[0] + 1,
                 signature=f"class {name}",
             )
             superclass = text(node.child_by_field_name("superclass"))
             if not superclass:
-                heritage = next((child for child in node.children if child.type == "class_heritage"), None)
+                heritage = next(
+                    (child for child in node.children if child.type == "class_heritage"), None
+                )
                 match = re.search(r"\bextends\s+([\w.$]+)", text(heritage))
                 superclass = match.group(1) if match else ""
             if superclass:
-                builder.add_pending(symbol, superclass, "EXTENDS", path, node.start_point[0] + 1,
-                                    node.end_point[0] + 1)
+                builder.add_pending(
+                    symbol,
+                    superclass,
+                    "EXTENDS",
+                    path,
+                    node.start_point[0] + 1,
+                    node.end_point[0] + 1,
+                )
             for child in node.children:
                 visit(child, symbol, symbol)
             return
         if kind in {"function_declaration", "generator_function_declaration"}:
             name = text(node.child_by_field_name("name")) or "anonymous"
             symbol = builder.add_symbol(
-                file_uri=file_uri, parent_uri=current_class, name=name,
-                node_type="METHOD" if current_class else "FUNCTION", path=path,
-                line_start=node.start_point[0] + 1, line_end=node.end_point[0] + 1,
+                file_uri=file_uri,
+                parent_uri=current_class,
+                name=name,
+                node_type="METHOD" if current_class else "FUNCTION",
+                path=path,
+                line_start=node.start_point[0] + 1,
+                line_end=node.end_point[0] + 1,
                 signature=_ts_signature(name, text(node.child_by_field_name("parameters"))),
             )
             for child in node.children:
@@ -511,8 +565,13 @@ def _parse_tree_sitter(
         if kind == "method_definition":
             name = text(node.child_by_field_name("name")) or "anonymous"
             symbol = builder.add_symbol(
-                file_uri=file_uri, parent_uri=current_class, name=name, node_type="METHOD", path=path,
-                line_start=node.start_point[0] + 1, line_end=node.end_point[0] + 1,
+                file_uri=file_uri,
+                parent_uri=current_class,
+                name=name,
+                node_type="METHOD",
+                path=path,
+                line_start=node.start_point[0] + 1,
+                line_end=node.end_point[0] + 1,
                 signature=_ts_signature(name, text(node.child_by_field_name("parameters"))),
             )
             for child in node.children:
@@ -523,9 +582,13 @@ def _parse_tree_sitter(
             if value is not None and value.type in {"arrow_function", "function_expression"}:
                 name = text(node.child_by_field_name("name")) or "anonymous"
                 symbol = builder.add_symbol(
-                    file_uri=file_uri, parent_uri=current_class, name=name,
-                    node_type="METHOD" if current_class else "FUNCTION", path=path,
-                    line_start=node.start_point[0] + 1, line_end=node.end_point[0] + 1,
+                    file_uri=file_uri,
+                    parent_uri=current_class,
+                    name=name,
+                    node_type="METHOD" if current_class else "FUNCTION",
+                    path=path,
+                    line_start=node.start_point[0] + 1,
+                    line_end=node.end_point[0] + 1,
                     signature=_ts_signature(name, text(value.child_by_field_name("parameters"))),
                 )
                 for child in value.children:
@@ -536,8 +599,14 @@ def _parse_tree_sitter(
             reference = text(func)
             if "." in reference:
                 reference = reference.rsplit(".", 1)[-1]
-            builder.add_pending(current_symbol, reference, "CALLS", path, node.start_point[0] + 1,
-                                node.end_point[0] + 1)
+            builder.add_pending(
+                current_symbol,
+                reference,
+                "CALLS",
+                path,
+                node.start_point[0] + 1,
+                node.end_point[0] + 1,
+            )
         for child in node.children:
             visit(child, current_symbol, current_class)
 
@@ -554,8 +623,11 @@ def _tree_sitter_parser(suffix: str) -> Any:
             "TypeScript/JavaScript analysis needs tree-sitter parser packages; run pip install -e ."
         ) from err
     capsule = (
-        typescript.language_tsx() if suffix == ".tsx" else typescript.language_typescript()
-        if suffix == ".ts" else javascript.language()
+        typescript.language_tsx()
+        if suffix == ".tsx"
+        else typescript.language_typescript()
+        if suffix == ".ts"
+        else javascript.language()
     )
     language = Language(capsule)
     try:
@@ -571,11 +643,13 @@ def _refresh_file_counts(graph: CodeProjectGraph) -> None:
     for result in graph.file_results:
         file_uri = f"{graph.project_uri}/files/{result.path}"
         descendants = [
-            node for node in graph.nodes
+            node
+            for node in graph.nodes
             if node.source_uri == file_uri or node.source_uri.startswith(file_uri + "/")
         ]
         related = [
-            edge for edge in graph.edges
+            edge
+            for edge in graph.edges
             if edge.subject_uri == file_uri or edge.subject_uri.startswith(file_uri + "/")
         ]
         result.node_count = len(descendants)
@@ -596,7 +670,7 @@ def _summarize_project(graph: CodeProjectGraph, core: Any | None) -> None:
     try:
         result = core.complete(
             system_prompt=(
-                "[CODE_SUMMARY] Return JSON {\"summary\": string}. Give a concise, "
+                '[CODE_SUMMARY] Return JSON {"summary": string}. Give a concise, '
                 "factual code-project purpose. Do not invent dependencies or behaviour."
             ),
             user_prompt=(
@@ -625,8 +699,13 @@ def _safe_archive_path(path: str) -> str:
 
 def _language_for_suffix(suffix: str) -> str:
     return {
-        ".py": "Python", ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript",
-        ".jsx": "JavaScript", ".md": "Markdown", ".txt": "Text",
+        ".py": "Python",
+        ".ts": "TypeScript",
+        ".tsx": "TypeScript",
+        ".js": "JavaScript",
+        ".jsx": "JavaScript",
+        ".md": "Markdown",
+        ".txt": "Text",
     }.get(suffix, "Text")
 
 
@@ -684,7 +763,9 @@ def _resolve_js_import(reference: str, _current_path: str, files: dict[str, str]
     base = str(PurePosixPath(_current_path).parent / reference)
     candidates = [base]
     candidates.extend(base + suffix for suffix in (".ts", ".tsx", ".js", ".jsx"))
-    candidates.extend(str(PurePosixPath(base) / f"index{suffix}") for suffix in (".ts", ".tsx", ".js", ".jsx"))
+    candidates.extend(
+        str(PurePosixPath(base) / f"index{suffix}") for suffix in (".ts", ".tsx", ".js", ".jsx")
+    )
     for candidate in candidates:
         normal = str(PurePosixPath(candidate))
         if normal in files:

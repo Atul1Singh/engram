@@ -147,7 +147,10 @@ class Neo4jStore:
         )
         with self.writer().session() as session:
             result = session.run(
-                query, tenant_id=tid, source_uri=source_uri, props=props,
+                query,
+                tenant_id=tid,
+                source_uri=source_uri,
+                props=props,
             ).single()
             node = dict(result["n"]) if result else {}
             if parent_uri:
@@ -302,15 +305,19 @@ class Neo4jStore:
             "label: coalesce(rel.relation_label, type(rel)), status: rel.status}] AS edges"
         )
         with self.reader().session() as session:
-            row = session.run(
-                cypher, tenant_id=tid, project_uri=project_uri, limit=limit
-            ).single()
+            row = session.run(cypher, tenant_id=tid, project_uri=project_uri, limit=limit).single()
         if not row:
             return {"nodes": [], "edges": []}
-        return {"nodes": [dict(node) for node in row["nodes"]], "edges": [dict(edge) for edge in row["edges"]]}
+        return {
+            "nodes": [dict(node) for node in row["nodes"]],
+            "edges": [dict(edge) for edge in row["edges"]],
+        }
 
     def code_node_details(
-        self, *, source_uri: str, tenant_id: str | None = None,
+        self,
+        *,
+        source_uri: str,
+        tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
         tid = tenant_id or current_tenant_id()
         cypher = (
@@ -337,7 +344,11 @@ class Neo4jStore:
             return None
         node = dict(row["node"])
         node.pop("l0_embedding", None)
-        return {"node": node, "outgoing": list(row["outgoing"] or []), "incoming": list(row["incoming"] or [])}
+        return {
+            "node": node,
+            "outgoing": list(row["outgoing"] or []),
+            "incoming": list(row["incoming"] or []),
+        }
 
     # ------------------------------------------------------------------
     # Vector search (§3.2 L1) — tenant-scoped
@@ -371,7 +382,9 @@ class Neo4jStore:
             "score, node.id AS id, node.node_type AS node_type ORDER BY score DESC"
         )
         params: dict[str, Any] = {
-            "k": over_k, "vec": query_embedding, "floor": dormant_floor,
+            "k": over_k,
+            "vec": query_embedding,
+            "floor": dormant_floor,
             "tenant_id": tid,
         }
         if uri_prefix:

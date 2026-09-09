@@ -60,7 +60,9 @@ def _run_compaction(state: AppState, session_id: str, tenant_id: str) -> None:
             return
         if not mgr.needs_compaction(sess):
             return
-        compact_session(mgr, sess, state.core, sqlite=state.sqlite, tenant_id=tenant_id)
+        compact_session(
+            mgr, sess, state.core, control_plane=state.control_plane, tenant_id=tenant_id
+        )
     except Exception:
         log.exception("auto-compaction failed for session %s", session_id)
 
@@ -78,7 +80,7 @@ def _append_turn_and_record(
     user_turn = sess.turns[-2]
     asst_turn = sess.turns[-1]
     pid = pair_id_fn(session_id, user_turn.turn_idx, asst_turn.turn_idx)
-    state.sqlite.record_event(
+    state.control_plane.record_event(
         pair_id=pid,
         session_id=session_id,
         source="session",
@@ -178,7 +180,7 @@ def _sse_chat_stream_realtime(
     try:
         answer = result.answer
         for i in range(0, len(answer), 12):
-            yield f"event: delta\ndata: {_json.dumps({'text': answer[i:i+12]})}\n\n"
+            yield f"event: delta\ndata: {_json.dumps({'text': answer[i : i + 12]})}\n\n"
     except Exception as err:
         log.exception("streaming failed")
         yield f"event: error\ndata: {_json.dumps({'error': str(err)})}\n\n"
@@ -252,7 +254,12 @@ def chat_completions(
     def _stream_and_ingest() -> Any:
         try:
             yield from _sse_chat_stream_realtime(
-                _ctx, _req, _session, _state, result_box=_result_box, tenant_id=_tenant_id,
+                _ctx,
+                _req,
+                _session,
+                _state,
+                result_box=_result_box,
+                tenant_id=_tenant_id,
             )
         except Exception:
             return

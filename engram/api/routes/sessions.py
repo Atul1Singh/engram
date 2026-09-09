@@ -99,7 +99,7 @@ def end_session(session_id: str) -> dict[str, Any]:
         mgr,
         sess,
         state.core,
-        sqlite=state.sqlite,
+        control_plane=state.control_plane,
         fs=state.fs,
         neo4j=state.neo4j,
         embed=state.embed,
@@ -119,7 +119,7 @@ def add_message(session_id: str, req: MessageRequest) -> MessageResponse:
     user_turn = sess.turns[-2]
     asst_turn = sess.turns[-1]
     pid = pair_id_fn(session_id, user_turn.turn_idx, asst_turn.turn_idx)
-    event_id, _ = state.sqlite.record_event(
+    event_id, _ = state.control_plane.record_event(
         pair_id=pid,
         session_id=session_id,
         source="session",
@@ -145,7 +145,9 @@ def compact_now(session_id: str) -> CompactResponse:
     sess = mgr.get(session_id)
     if sess is None:
         raise HTTPException(status_code=404, detail="session not found")
-    sess = compact_session(mgr, sess, state.core, sqlite=state.sqlite, tenant_id=tenant_id)
+    sess = compact_session(
+        mgr, sess, state.core, control_plane=state.control_plane, tenant_id=tenant_id
+    )
     return CompactResponse(
         session_id=sess.session_id,
         status=sess.status,
@@ -162,10 +164,13 @@ def _run_compaction(state: AppState, session_id: str, tenant_id: str) -> None:
             return
         if not mgr.needs_compaction(sess):
             return
-        # Pass sqlite so §8.3.2 re-ingest of the uncompacted turns kicks in.
-        compact_session(mgr, sess, state.core, sqlite=state.sqlite, tenant_id=tenant_id)
+        # Pass control_plane so §8.3.2 re-ingest of the uncompacted turns kicks in.
+        compact_session(
+            mgr, sess, state.core, control_plane=state.control_plane, tenant_id=tenant_id
+        )
     except Exception:
         import logging
+
         logging.getLogger(__name__).exception("auto-compaction failed for session %s", session_id)
 
 

@@ -24,7 +24,7 @@ def normalize_uri(uri: str) -> str:
     """Ensure a mem:// URI is well-formed and ends with '/' for directories."""
     if not uri.startswith(MEM_SCHEME):
         raise UriError(f"not a mem:// URI: {uri!r}")
-    body = uri[len(MEM_SCHEME):]
+    body = uri[len(MEM_SCHEME) :]
     body = body.strip("/")
     if not body:
         raise UriError("empty mem:// URI")
@@ -38,8 +38,10 @@ def uri_to_path(uri: str, data_dir: str | Path) -> Path:
     cleaned = uri.replace("mem:\\\\", "mem://").replace("mem:\\", "mem://")
     while cleaned.startswith("mem://mem://"):
         cleaned = cleaned[6:]
-    cleaned = normalize_uri(cleaned) if is_mem_uri(cleaned) else f"{MEM_SCHEME}{cleaned.lstrip('/')}"
-    body = cleaned[len(MEM_SCHEME):]
+    cleaned = (
+        normalize_uri(cleaned) if is_mem_uri(cleaned) else f"{MEM_SCHEME}{cleaned.lstrip('/')}"
+    )
+    body = cleaned[len(MEM_SCHEME) :]
     return Path(data_dir) / body
 
 
@@ -57,7 +59,7 @@ def path_to_uri(path: str | Path, data_dir: str | Path) -> str:
 def parent_uri(uri: str) -> str | None:
     """Return the parent directory URI, or None if already at root."""
     uri = normalize_uri(uri)
-    body = uri[len(MEM_SCHEME):]
+    body = uri[len(MEM_SCHEME) :]
     if "/" not in body:
         return None
     parent = body.rsplit("/", 1)[0]
@@ -67,10 +69,12 @@ def parent_uri(uri: str) -> str | None:
 def uri_depth(uri: str) -> int:
     """Number of path segments below the root (mem://user → 1, mem://user/x → 2)."""
     uri = normalize_uri(uri)
-    return len(uri[len(MEM_SCHEME):].split("/"))
+    return len(uri[len(MEM_SCHEME) :].split("/"))
 
 
-def semantic_filename(entity_or_episode_slug: str, one_line_summary: str, max_len: int = 120) -> str:
+def semantic_filename(
+    entity_or_episode_slug: str, one_line_summary: str, max_len: int = 120
+) -> str:
     """Build the per-file semantic filename used by §6.1.2:
     {entity_slug}_{summary_slug}.md or {YYYY-MM-DD}_{summary_slug}.md.
 

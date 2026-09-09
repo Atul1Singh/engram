@@ -28,8 +28,8 @@ def process_ingest_activity(event_id: str) -> str:
     try:
         state = get_state()
         result = process_event(make_ingest_context(state), event_id)
-        if isinstance(state.sqlite, PostgresStore):
-            state.sqlite.mark_aggregate_dispatches_complete("INGEST", event_id)
+        if isinstance(state.control_plane, PostgresStore):
+            state.control_plane.mark_aggregate_dispatches_complete("INGEST", event_id)
         return result
     except (ValueError, KeyError) as err:
         raise ApplicationError(str(err), type="InvalidIngest", non_retryable=True) from err
@@ -45,9 +45,9 @@ def mark_event_failed_activity(event_id: str, error: str) -> None:
     set_current_tenant(None)
     try:
         state = get_state()
-        state.sqlite.set_event_status(event_id, "FAILED", error_message=error)
-        if isinstance(state.sqlite, PostgresStore):
-            state.sqlite.mark_aggregate_dispatches_complete("INGEST", event_id)
+        state.control_plane.set_event_status(event_id, "FAILED", error_message=error)
+        if isinstance(state.control_plane, PostgresStore):
+            state.control_plane.mark_aggregate_dispatches_complete("INGEST", event_id)
     finally:
         set_current_tenant(None)
 
@@ -56,10 +56,10 @@ def mark_event_failed_activity(event_id: str, error: str) -> None:
 def process_consolidation_activity(task_id: str) -> str:
     set_current_tenant(None)
     state = get_state()
-    with state.sqlite.transaction() as conn:
+    with state.control_plane.transaction() as conn:
         row = conn.execute(
             "UPDATE consolidation_tasks SET status = 'PROCESSING', "
-            "started_at = coalesce(started_at, datetime('now')), "
+            "started_at = coalesce(started_at, CURRENT_TIMESTAMP), "
             "retry_count = CASE WHEN status = 'PROCESSING' "
             "THEN retry_count + 1 ELSE retry_count END, error_message = NULL "
             "WHERE task_id = ? AND status IN ('PENDING', 'PROCESSING') "
@@ -67,10 +67,14 @@ def process_consolidation_activity(task_id: str) -> str:
             (task_id,),
         ).fetchone()
     if row is None:
-        existing = state.sqlite.get_conn().execute(
-            "SELECT status FROM consolidation_tasks WHERE task_id = ?",
-            (task_id,),
-        ).fetchone()
+        existing = (
+            state.control_plane.get_conn()
+            .execute(
+                "SELECT status FROM consolidation_tasks WHERE task_id = ?",
+                (task_id,),
+            )
+            .fetchone()
+        )
         if existing is None:
             raise ApplicationError(
                 f"unknown consolidation task: {task_id}",
@@ -78,10 +82,8 @@ def process_consolidation_activity(task_id: str) -> str:
                 non_retryable=True,
             )
         if existing["status"] == "COMPLETE":
-            if isinstance(state.sqlite, PostgresStore):
-                state.sqlite.mark_aggregate_dispatches_complete(
-                    "CONSOLIDATION", task_id
-                )
+            if isinstance(state.control_plane, PostgresStore):
+                state.control_plane.mark_aggregate_dispatches_complete("CONSOLIDATION", task_id)
             return "ALREADY_PROCESSED"
         raise ApplicationError(
             f"consolidation task {task_id} is {existing['status']}",
@@ -102,7 +104,7 @@ def process_consolidation_activity(task_id: str) -> str:
     try:
         ctx = ConsolidationContext(
             cfg=state.cfg,
-            sqlite=state.sqlite,
+            control_plane=state.control_plane,
             fs=state.fs,
             neo4j=state.neo4j,
             core=state.core,
@@ -110,22 +112,20 @@ def process_consolidation_activity(task_id: str) -> str:
             overview_cache=state.overview_cache,
         )
         _dispatch(ctx, task)
-        with state.sqlite.transaction() as conn:
+        with state.control_plane.transaction() as conn:
             conn.execute(
                 "UPDATE consolidation_tasks SET status = 'COMPLETE', "
-                "completed_at = datetime('now'), error_message = NULL "
+                "completed_at = CURRENT_TIMESTAMP, error_message = NULL "
                 "WHERE task_id = ?",
                 (task_id,),
             )
-        if isinstance(state.sqlite, PostgresStore):
-            state.sqlite.mark_aggregate_dispatches_complete(
-                "CONSOLIDATION", task_id
-            )
+        if isinstance(state.control_plane, PostgresStore):
+            state.control_plane.mark_aggregate_dispatches_complete("CONSOLIDATION", task_id)
     except Exception as err:
         # Keep PROCESSING so a Temporal retry can reclaim the same durable
         # task after an exception or worker crash. The previous code treated
         # this state as already processed and silently skipped the retry.
-        with state.sqlite.transaction() as conn:
+        with state.control_plane.transaction() as conn:
             conn.execute(
                 "UPDATE consolidation_tasks SET error_message = ? "
                 "WHERE task_id = ? AND status = 'PROCESSING'",
@@ -148,17 +148,15 @@ def mark_task_failed_activity(task_id: str, error: str) -> None:
     set_current_tenant(None)
     try:
         state = get_state()
-        with state.sqlite.transaction() as conn:
+        with state.control_plane.transaction() as conn:
             conn.execute(
                 "UPDATE consolidation_tasks SET status = 'FAILED', "
-                "completed_at = datetime('now'), error_message = ? "
+                "completed_at = CURRENT_TIMESTAMP, error_message = ? "
                 "WHERE task_id = ?",
                 (error, task_id),
             )
-        if isinstance(state.sqlite, PostgresStore):
-            state.sqlite.mark_aggregate_dispatches_complete(
-                "CONSOLIDATION", task_id
-            )
+        if isinstance(state.control_plane, PostgresStore):
+            state.control_plane.mark_aggregate_dispatches_complete("CONSOLIDATION", task_id)
     finally:
         set_current_tenant(None)
 
@@ -167,12 +165,12 @@ def mark_task_failed_activity(task_id: str, error: str) -> None:
 def run_reconciliation_activity() -> dict[str, int]:
     """Repair missing Temporal dispatches without duplicating active work."""
     state = get_state()
-    if not isinstance(state.sqlite, PostgresStore):
+    if not isinstance(state.control_plane, PostgresStore):
         raise RuntimeError("Temporal reconciliation requires PostgresStore")
     set_current_tenant(None)
     try:
         activity.heartbeat("starting reconciliation")
-        result = state.sqlite.repair_dispatches()
+        result = state.control_plane.repair_dispatches()
         activity.heartbeat("reconciliation complete")
         return result
     finally:
@@ -189,7 +187,7 @@ def scan_stale_overviews_activity() -> int:
         result = run_stale_overview_scan(
             ReconciliationContext(
                 cfg=state.cfg,
-                sqlite=state.sqlite,
+                control_plane=state.control_plane,
                 neo4j=state.neo4j,
             ),
             strict=True,
@@ -210,9 +208,7 @@ def run_decay_activity() -> int:
         updated = run_daily(
             state.neo4j,
             state.cfg.decay,
-            progress_callback=lambda count: activity.heartbeat(
-                f"updated {count} nodes"
-            ),
+            progress_callback=lambda count: activity.heartbeat(f"updated {count} nodes"),
             strict=True,
         )
         activity.heartbeat(f"decay complete: {updated} nodes")

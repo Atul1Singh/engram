@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from engram.config import EngramConfig
     from engram.storage.postgres import PostgresStore
-    from engram.storage.sqlite import SqliteStore
-
-    ControlPlaneStoreType: TypeAlias = SqliteStore | PostgresStore
-else:
-    ControlPlaneStoreType = Any
 
 
 class ControlPlaneStore(Protocol):
-    """Durable event/control-plane operations shared by SQLite and Postgres."""
+    """Durable PostgreSQL event/control-plane operations."""
 
     def get_conn(self): ...
     def transaction(self): ...
@@ -28,18 +23,13 @@ class ControlPlaneStore(Protocol):
     def queue_depth(self, **kwargs): ...
 
 
-def build_control_plane_store(cfg: EngramConfig) -> ControlPlaneStoreType:
-    """Build the configured control plane without initializing unrelated services."""
-    if cfg.event_ledger.backend == "postgres":
-        from engram.storage.postgres import PostgresStore
+def build_control_plane_store(cfg: EngramConfig) -> PostgresStore:
+    """Build the PostgreSQL control plane."""
+    from engram.storage.postgres import PostgresStore
 
-        return PostgresStore(
-            cfg.event_ledger.dsn or "",
-            initialize_schema=False,
-            ingest_task_queue=cfg.temporal.ingest_task_queue,
-            consolidation_task_queue=cfg.temporal.consolidation_task_queue,
-        )
-
-    from engram.storage.sqlite import SqliteStore
-
-    return SqliteStore(cfg.event_ledger.path)
+    return PostgresStore(
+        cfg.event_ledger.dsn or "",
+        initialize_schema=False,
+        ingest_task_queue=cfg.temporal.ingest_task_queue,
+        consolidation_task_queue=cfg.temporal.consolidation_task_queue,
+    )

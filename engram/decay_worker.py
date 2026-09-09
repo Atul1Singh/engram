@@ -16,9 +16,14 @@ log = logging.getLogger(__name__)
 def _due(schedule: str, now: datetime) -> bool:
     """Support the configured daily ``minute hour * * *`` schedule only."""
     fields = schedule.split()
-    if (len(fields) != 5 or fields[2:] != ["*", "*", "*"]
-            or not fields[0].isdigit() or not fields[1].isdigit()
-            or not 0 <= int(fields[0]) <= 59 or not 0 <= int(fields[1]) <= 23):
+    if (
+        len(fields) != 5
+        or fields[2:] != ["*", "*", "*"]
+        or not fields[0].isdigit()
+        or not fields[1].isdigit()
+        or not 0 <= int(fields[0]) <= 59
+        or not 0 <= int(fields[1]) <= 23
+    ):
         raise ValueError("single-host decay supports only a daily 'minute hour * * *' schedule")
     return fields[0] == str(now.minute) and fields[1] == str(now.hour)
 

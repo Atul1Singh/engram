@@ -100,6 +100,7 @@ class OrchestratorContext:
 # Top-level entry
 # ----------------------------------------------------------------------
 
+
 def run_query(
     ctx: OrchestratorContext,
     *,
@@ -160,8 +161,10 @@ def _run_query(
             # still get the retrieval cascade.
             log.warning("L0 gate error; defaulting to CONTINUE: %s", err)
             from engram.retrieval.l0_gate import GateDecision
+
             gate = GateDecision(
-                decision="CONTINUE", reason=f"l0-error:{type(err).__name__}",
+                decision="CONTINUE",
+                reason=f"l0-error:{type(err).__name__}",
             )
     md.latency_ms["l0_gate"] = (time.perf_counter() - t) * 1000
     md.l0_decision = gate.decision
@@ -170,14 +173,25 @@ def _run_query(
     if gate.decision == "BYPASS":
         # Go straight to the frontier with only session context + query.
         msc = _assemble_msc(session_context=session_context, ltm_blocks=[], user_query=query)
-        return _answer_loop(ctx, md, session_context, query, msc, max_reentries,
-                            max_depth=max_depth, accumulated_hits=[], on_step=on_step)
+        return _answer_loop(
+            ctx,
+            md,
+            session_context,
+            query,
+            msc,
+            max_reentries,
+            max_depth=max_depth,
+            accumulated_hits=[],
+            on_step=on_step,
+        )
 
     # --- L1 ------------------------------------------------------------------
     t = time.perf_counter()
     with tracing.span("query.l1_plan"):
         plan = _l1_plan(
-            ctx, query=query, session_context=session_context,
+            ctx,
+            query=query,
+            session_context=session_context,
             memory_hit=gate.memory_hit,
         )
     md.latency_ms["l1_plan"] = (time.perf_counter() - t) * 1000
@@ -192,8 +206,17 @@ def _run_query(
             ltm_blocks=[plan["session_answer_context"]],
             user_query=query,
         )
-        return _answer_loop(ctx, md, session_context, query, msc, max_reentries,
-                            max_depth=max_depth, accumulated_hits=[], on_step=on_step)
+        return _answer_loop(
+            ctx,
+            md,
+            session_context,
+            query,
+            msc,
+            max_reentries,
+            max_depth=max_depth,
+            accumulated_hits=[],
+            on_step=on_step,
+        )
 
     t = time.perf_counter()
     with tracing.span("query.l1_execute"):
@@ -232,8 +255,10 @@ def _run_query(
         t = time.perf_counter()
         with tracing.span(f"query.{level_name.lower()}_execute"):
             current_results = _execute_commands(
-                ctx, ln_plan.get("commands", []),
-                level=level_name, existing=current_results,
+                ctx,
+                ln_plan.get("commands", []),
+                level=level_name,
+                existing=current_results,
             )
         md.latency_ms[f"{level_name.lower()}_execute"] = (time.perf_counter() - t) * 1000
         md.nodes_retrieved = len(current_results)
@@ -265,6 +290,7 @@ def _run_query(
 # Planning
 # ----------------------------------------------------------------------
 
+
 def _l1_plan(
     ctx: OrchestratorContext,
     *,
@@ -273,9 +299,7 @@ def _l1_plan(
     memory_hit: dict | None,
 ) -> dict[str, Any]:
     try:
-        tree = render_tree(
-            ctx.fs, max_tokens=ctx.cfg.filesystem.tree_display_max_tokens
-        )
+        tree = render_tree(ctx.fs, max_tokens=ctx.cfg.filesystem.tree_display_max_tokens)
     except Exception as err:
         log.warning("tree rendering failed; continuing with empty tree: %s", err)
         tree = "(tree render unavailable)"
@@ -352,6 +376,7 @@ def _ln_plan(
 # Execution
 # ----------------------------------------------------------------------
 
+
 def _execute_l1(
     ctx: OrchestratorContext, plan: dict[str, Any], original_query: str
 ) -> list[dict[str, Any]]:
@@ -362,9 +387,7 @@ def _execute_l1(
     for q in queries[:3]:
         try:
             emb = ctx.embed.embed(q)
-            rows = ctx.neo4j.vector_search(
-                emb, k=k, dormant_floor=ctx.cfg.decay.dormant_floor
-            )
+            rows = ctx.neo4j.vector_search(emb, k=k, dormant_floor=ctx.cfg.decay.dormant_floor)
         except Exception as err:
             # §Graceful degradation: if embeddings or Neo4j are unavailable we
             # continue with zero vector hits rather than failing the query.
@@ -414,8 +437,9 @@ def _execute_commands(
     )
     for cmd in commands:
         template = cmd.get("template") or cmd.get("command")
-        params = cmd.get("params") or {k: v for k, v in cmd.items()
-                                       if k not in {"template", "command"}}
+        params = cmd.get("params") or {
+            k: v for k, v in cmd.items() if k not in {"template", "command"}
+        }
         if not template:
             continue
 
@@ -424,23 +448,27 @@ def _execute_commands(
             uri = params.get("uri")
             if uri and ctx.fs.exists(uri):
                 overview = ctx.fs.read_overview(uri) or ""
-                out.append({
-                    "source_uri": uri,
-                    "l0_abstract": overview[:500],
-                    "overview": overview,
-                    "retrieval_level": "L3",
-                })
+                out.append(
+                    {
+                        "source_uri": uri,
+                        "l0_abstract": overview[:500],
+                        "overview": overview,
+                        "retrieval_level": "L3",
+                    }
+                )
             continue
         if template == "cat":
             uri = params.get("uri")
             if uri and ctx.fs.exists(uri) and uri not in seen:
                 body = _read_full_body(ctx, uri) or ""
                 seen.add(uri)
-                out.append({
-                    "source_uri": uri,
-                    "l0_abstract": body.splitlines()[0][:500] if body else "",
-                    "retrieval_level": "L4",
-                })
+                out.append(
+                    {
+                        "source_uri": uri,
+                        "l0_abstract": body.splitlines()[0][:500] if body else "",
+                        "retrieval_level": "L4",
+                    }
+                )
             continue
 
         # --- Vector search ----------------------------------------------
@@ -452,7 +480,9 @@ def _execute_commands(
                 try:
                     emb = ctx.embed.embed(query_text)
                     rows = ctx.neo4j.vector_search(
-                        emb, k=k, uri_prefix=scope,
+                        emb,
+                        k=k,
+                        uri_prefix=scope,
                         dormant_floor=ctx.cfg.decay.dormant_floor,
                     )
                 except Exception as err:
@@ -489,30 +519,35 @@ def _execute_commands(
     return out
 
 
-def _alias_to_template(
-    command: str, params: dict[str, Any]
-) -> tuple[str, dict[str, Any]] | None:
+def _alias_to_template(command: str, params: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Translate short-form CLI commands (§8.4) into Cypher template calls."""
     if command == "ls":
         uri = params.get("uri") or params.get("node_uri")
         if uri:
-            return ("t_children_of", {"uri": uri,
-                                      "limit": int(params.get("limit", 50))})
+            return ("t_children_of", {"uri": uri, "limit": int(params.get("limit", 50))})
         return None
     if command == "rel":
         node_uri = params.get("node_id") or params.get("node_uri") or params.get("uri")
         rel = params.get("type") or params.get("relation")
         hops = int(params.get("hops", 1))
         if node_uri:
-            return ("t_neighbours_by_relation",
-                    {"node_uri": node_uri, "relation": rel, "hops": hops,
-                     "limit": int(params.get("limit", 25))})
+            return (
+                "t_neighbours_by_relation",
+                {
+                    "node_uri": node_uri,
+                    "relation": rel,
+                    "hops": hops,
+                    "limit": int(params.get("limit", 25)),
+                },
+            )
         return None
     if command == "history":
         node_uri = params.get("node_id") or params.get("node_uri") or params.get("uri")
         if node_uri:
-            return ("t_history_chain",
-                    {"node_uri": node_uri, "limit": int(params.get("limit", 20))})
+            return (
+                "t_history_chain",
+                {"node_uri": node_uri, "limit": int(params.get("limit", 20))},
+            )
         return None
     return None
 
@@ -520,6 +555,7 @@ def _alias_to_template(
 # ----------------------------------------------------------------------
 # MSC assembly
 # ----------------------------------------------------------------------
+
 
 def _summarise_results(results: list[dict[str, Any]], *, limit: int) -> str:
     lines = []
@@ -628,9 +664,7 @@ def _assemble_msc(
     parts = []
     if session_text:
         parts.append(f"## Session context\n{session_text}")
-    parts.append(
-        "## Retrieved memory\n" + (ltm_text or "(no relevant long-term memory found)")
-    )
+    parts.append("## Retrieved memory\n" + (ltm_text or "(no relevant long-term memory found)"))
     parts.append(f"## User query\n{query_text}")
     return "\n\n".join(parts)
 
@@ -674,6 +708,7 @@ def _est_tokens(text: str) -> int:
 # Frontier re-entry loop
 # ----------------------------------------------------------------------
 
+
 def _answer_loop(
     ctx: OrchestratorContext,
     md: RetrievalMetadata,
@@ -705,9 +740,7 @@ def _answer_loop(
             # can distinguish "no answer" from "crashed".
             log.error("frontier call failed at reentry=%d: %s", reentries, err)
             md.reentries = reentries
-            md.latency_ms[f"frontier_answer_{reentries}"] = (
-                time.perf_counter() - t
-            ) * 1000
+            md.latency_ms[f"frontier_answer_{reentries}"] = (time.perf_counter() - t) * 1000
             _notify_step(on_step, md, "frontier_error")
             return QueryResult(
                 answer=(
@@ -720,8 +753,9 @@ def _answer_loop(
         if verdict.verdict == "ANSWER" or not allow_more:
             md.reentries = reentries
             _notify_step(on_step, md, "frontier_answer")
-            return QueryResult(answer=verdict.answer or "(no answer produced)",
-                                retrieval_metadata=md)
+            return QueryResult(
+                answer=verdict.answer or "(no answer produced)", retrieval_metadata=md
+            )
         reentries += 1
         md.reentries = reentries
         followups = verdict.suggested_queries or [query]

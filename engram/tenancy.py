@@ -3,7 +3,7 @@
 Each tenant is a logical slice of the system:
   - its own sub-directory under the filesystem root
   - `tenant_id` property on every KG node + filter in every Cypher template
-  - `tenant_id` column on every SQLite/Postgres table + filter in every query
+  - `tenant_id` column on every PostgreSQL table + filter in every query
   - its own rate-limit bucket + token / memory quotas
   - its own API keys (rotatable; stored as SHA-256 hashes)
 
@@ -23,12 +23,9 @@ import hashlib
 import json
 import re
 import secrets
-import sqlite3
-import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any
 
 DEFAULT_TENANT_ID = "_default"
@@ -42,10 +39,11 @@ _current_tenant: contextvars.ContextVar[Tenant | None] = contextvars.ContextVar(
 @dataclass
 class TenantQuotas:
     """Per-tenant resource caps. Use -1 for unlimited."""
+
     requests_per_minute: int = 120
     ingest_per_minute: int = 600
-    max_memories: int = -1                   # hard cap on KG node count
-    max_monthly_tokens: int = -1             # frontier token ceiling
+    max_memories: int = -1  # hard cap on KG node count
+    max_monthly_tokens: int = -1  # frontier token ceiling
     max_consolidation_backlog: int = 10_000
 
 
@@ -56,7 +54,7 @@ class Tenant:
     api_key_hashes: list[str] = field(default_factory=list)
     quotas: TenantQuotas = field(default_factory=TenantQuotas)
     created_at: str = ""
-    status: str = "ACTIVE"                   # ACTIVE | SUSPENDED | DELETED
+    status: str = "ACTIVE"  # ACTIVE | SUSPENDED | DELETED
 
     def matches_key(self, api_key: str) -> bool:
         digest = hash_key(api_key)
@@ -89,6 +87,7 @@ class Tenant:
 # API key helpers
 # ----------------------------------------------------------------------
 
+
 def hash_key(api_key: str) -> str:
     """Return a SHA-256 hex digest of an API key.
 
@@ -109,86 +108,29 @@ def generate_api_key(*, prefix: str = "engram") -> str:
 
 def validate_tenant_id(tenant_id: str) -> None:
     if not _TENANT_ID_RE.match(tenant_id):
-        raise ValueError(
-            f"invalid tenant_id {tenant_id!r}: must match {_TENANT_ID_RE.pattern}"
-        )
+        raise ValueError(f"invalid tenant_id {tenant_id!r}: must match {_TENANT_ID_RE.pattern}")
 
 
 # ----------------------------------------------------------------------
-# Registry (persisted in SQLite under the main control-plane DB)
+# Registry (persisted in the PostgreSQL control plane)
 # ----------------------------------------------------------------------
-
-_REGISTRY_SCHEMA = """
-CREATE TABLE IF NOT EXISTS tenants (
-    tenant_id      TEXT PRIMARY KEY,
-    payload        TEXT NOT NULL,
-    updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE TABLE IF NOT EXISTS api_keys (
-    key_hash       TEXT PRIMARY KEY,
-    tenant_id      TEXT NOT NULL REFERENCES tenants(tenant_id),
-    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
-    last_used_at   TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
-"""
 
 
 class TenantRegistry:
-    """Persistent tenant store keyed by tenant_id.
+    """Persistent PostgreSQL tenant store keyed by tenant ID."""
 
-    Stored in the control-plane SQLite (so tests and single-node deploys
-    don't need an extra dependency). The Postgres backend uses identical
-    SQL except for `datetime('now')` → `now()`; that swap is handled
-    by the PG store's constructor.
-    """
+    def __init__(self, store: Any) -> None:
+        if not hasattr(store, "get_conn") or not hasattr(store, "transaction"):
+            raise TypeError("TenantRegistry requires a PostgreSQL control-plane store")
+        self._store = store
 
-    def __init__(self, db_path: str | Path | Any) -> None:
-        # A ControlPlaneStore is used in production; accepting a path keeps
-        # SQLite-only development and existing callers backward compatible.
-        self._store = db_path if hasattr(db_path, "get_conn") else None
-        self._path = None if self._store is not None else Path(db_path)
-        if self._path is not None:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._tls = threading.local()
-        self._init()
-
-    def _conn(self) -> sqlite3.Connection:
-        if self._store is not None:
-            return self._store.get_conn()
-        conn = getattr(self._tls, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                str(self._path), isolation_level=None, check_same_thread=False,
-                timeout=30.0,
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            self._tls.conn = conn
-        return conn
+    def _conn(self) -> Any:
+        return self._store.get_conn()
 
     @contextmanager
     def _transaction(self):
-        if self._store is not None:
-            with self._store.transaction() as conn:
-                yield conn
-            return
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._store.transaction() as conn:
             yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-
-    def _init(self) -> None:
-        if self._store is not None:
-            # Control-plane bootstrap owns this schema for Postgres.
-            return
-        self._conn().executescript(_REGISTRY_SCHEMA)
 
     # ------------------------------------------------------------------
     # Tenant CRUD
@@ -223,7 +165,7 @@ class TenantRegistry:
         with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO tenants (tenant_id, payload, updated_at) "
-                "VALUES (?, ?, datetime('now'))",
+                "VALUES (?, ?, CURRENT_TIMESTAMP)",
                 (tenant.tenant_id, json.dumps(tenant.to_payload())),
             )
             conn.execute(
@@ -233,17 +175,20 @@ class TenantRegistry:
         return tenant, api_key
 
     def get(self, tenant_id: str) -> Tenant | None:
-        row = self._conn().execute(
-            "SELECT payload FROM tenants WHERE tenant_id = ?", (tenant_id,),
-        ).fetchone()
+        row = (
+            self._conn()
+            .execute(
+                "SELECT payload FROM tenants WHERE tenant_id = ?",
+                (tenant_id,),
+            )
+            .fetchone()
+        )
         if row is None:
             return None
         return Tenant.from_payload(json.loads(row["payload"]))
 
     def list(self) -> list[Tenant]:
-        rows = self._conn().execute(
-            "SELECT payload FROM tenants ORDER BY tenant_id"
-        ).fetchall()
+        rows = self._conn().execute("SELECT payload FROM tenants ORDER BY tenant_id").fetchall()
         return [Tenant.from_payload(json.loads(r["payload"])) for r in rows]
 
     def update_status(self, tenant_id: str, status: str) -> None:
@@ -263,8 +208,7 @@ class TenantRegistry:
     def _save(self, t: Tenant) -> None:
         with self._transaction() as conn:
             conn.execute(
-                "UPDATE tenants SET payload = ?, updated_at = datetime('now') "
-                "WHERE tenant_id = ?",
+                "UPDATE tenants SET payload = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ?",
                 (json.dumps(t.to_payload()), t.tenant_id),
             )
 
@@ -281,8 +225,7 @@ class TenantRegistry:
         t.api_key_hashes.append(digest)
         with self._transaction() as conn:
             conn.execute(
-                "UPDATE tenants SET payload = ?, updated_at = datetime('now') "
-                "WHERE tenant_id = ?",
+                "UPDATE tenants SET payload = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ?",
                 (json.dumps(t.to_payload()), tenant_id),
             )
             conn.execute(
@@ -300,8 +243,7 @@ class TenantRegistry:
         t.api_key_hashes.remove(key_hash)
         with self._transaction() as conn:
             conn.execute(
-                "UPDATE tenants SET payload = ?, updated_at = datetime('now') "
-                "WHERE tenant_id = ?",
+                "UPDATE tenants SET payload = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ?",
                 (json.dumps(t.to_payload()), tenant_id),
             )
             conn.execute(
@@ -312,9 +254,14 @@ class TenantRegistry:
 
     def resolve_key(self, api_key: str) -> Tenant | None:
         digest = hash_key(api_key)
-        row = self._conn().execute(
-            "SELECT tenant_id FROM api_keys WHERE key_hash = ?", (digest,),
-        ).fetchone()
+        row = (
+            self._conn()
+            .execute(
+                "SELECT tenant_id FROM api_keys WHERE key_hash = ?",
+                (digest,),
+            )
+            .fetchone()
+        )
         if row is None:
             return None
         t = self.get(row["tenant_id"])
@@ -323,7 +270,7 @@ class TenantRegistry:
         # best-effort: update last_used_at
         with suppress(Exception):
             self._conn().execute(
-                "UPDATE api_keys SET last_used_at = datetime('now') WHERE key_hash = ?",
+                "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE key_hash = ?",
                 (digest,),
             )
         return t
@@ -364,7 +311,7 @@ class TenantRegistry:
         with self._transaction() as conn:
             conn.execute(
                 "INSERT INTO tenants (tenant_id, payload, updated_at) "
-                "VALUES (?, ?, datetime('now'))",
+                "VALUES (?, ?, CURRENT_TIMESTAMP)",
                 (tenant.tenant_id, json.dumps(tenant.to_payload())),
             )
             if legacy_api_key:
@@ -378,6 +325,7 @@ class TenantRegistry:
 # ----------------------------------------------------------------------
 # Context propagation
 # ----------------------------------------------------------------------
+
 
 def set_current_tenant(tenant: Tenant | None) -> None:
     _current_tenant.set(tenant)
@@ -401,6 +349,7 @@ def require_tenant() -> Tenant:
 
 
 # ----------------------------------------------------------------------
+
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

@@ -87,9 +87,7 @@ async def create_bulk_job(
     dry_run: Annotated[bool, Form()] = False,
     session_id: Annotated[str | None, Form()] = None,
     project_name: Annotated[str | None, Form()] = None,
-    file_format: Annotated[
-        Literal["jsonl", "csv", "zip"] | None, Form()
-    ] = None,
+    file_format: Annotated[Literal["jsonl", "csv", "zip"] | None, Form()] = None,
 ) -> BulkJobResponse:
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
@@ -110,7 +108,9 @@ async def create_bulk_job(
             raw, job_id=job_id, default_session_id=session_id, source=source
         )
     if len(accepted) + len(rejected) + len(code_sources) > MAX_BULK_ROWS:
-        raise HTTPException(status_code=400, detail=f"bulk upload is limited to {MAX_BULK_ROWS} rows")
+        raise HTTPException(
+            status_code=400, detail=f"bulk upload is limited to {MAX_BULK_ROWS} rows"
+        )
 
     state = get_state()
     tenant_id = current_tenant_id()
@@ -170,7 +170,7 @@ async def create_bulk_job(
             user_idx = pair.user.turn_idx or 0
             asst_idx = pair.assistant.turn_idx or (user_idx + 1)
             pid = pair_id_fn(req.session_id or job_id, user_idx, asst_idx)
-            event_id, _ = state.sqlite.record_event(
+            event_id, _ = state.control_plane.record_event(
                 pair_id=pid,
                 session_id=req.session_id,
                 source=req.source,
@@ -180,10 +180,12 @@ async def create_bulk_job(
             )
             event_ids.append(event_id)
 
-    status_text = "DRY_RUN" if dry_run else (
-        "QUEUED" if event_ids else ("FAILED" if code_failed else "COMPLETE")
+    status_text = (
+        "DRY_RUN"
+        if dry_run
+        else ("QUEUED" if event_ids else ("FAILED" if code_failed else "COMPLETE"))
     )
-    state.sqlite.save_bulk_job(
+    state.control_plane.save_bulk_job(
         job_id=job_id,
         tenant_id=tenant_id,
         source=source,
@@ -197,7 +199,7 @@ async def create_bulk_job(
         event_ids=event_ids,
     )
     if code_items:
-        state.sqlite.save_bulk_code_items(
+        state.control_plane.save_bulk_code_items(
             job_id=job_id,
             tenant_id=tenant_id,
             project_uri=project_uri,
@@ -227,7 +229,7 @@ async def create_bulk_job(
 def get_bulk_job(job_id: str) -> BulkJobResponse:
     state = get_state()
     tenant_id = current_tenant_id()
-    job = state.sqlite.get_bulk_job(job_id, tenant_id=tenant_id)
+    job = state.control_plane.get_bulk_job(job_id, tenant_id=tenant_id)
     if job is None:
         raise HTTPException(status_code=404, detail="bulk job not found")
     _refresh_bulk_job_status(state, job, tenant_id=tenant_id)
@@ -239,33 +241,35 @@ def retry_failed_bulk_event(job_id: str, event_id: str) -> BulkEventResponse:
     """Requeue exactly one failed upload item; successful items stay untouched."""
     state = get_state()
     tenant_id = current_tenant_id()
-    job = state.sqlite.get_bulk_job(job_id, tenant_id=tenant_id)
+    job = state.control_plane.get_bulk_job(job_id, tenant_id=tenant_id)
     if job is None:
         raise HTTPException(status_code=404, detail="bulk job not found")
     if event_id not in set(job.get("event_ids") or []):
         raise HTTPException(status_code=404, detail="event does not belong to this bulk job")
-    event = state.sqlite.get_event(event_id, tenant_id=tenant_id)
+    event = state.control_plane.get_event(event_id, tenant_id=tenant_id)
     if event is None:
         raise HTTPException(status_code=404, detail="event not found")
     if event.get("status") != "FAILED":
         raise HTTPException(status_code=409, detail="only failed upload items can be retried")
 
-    if hasattr(state.sqlite, "retry_event") and state.cfg.temporal.enabled:
-        refreshed = state.sqlite.retry_event(event_id, tenant_id=tenant_id)
+    if hasattr(state.control_plane, "retry_event") and state.cfg.temporal.enabled:
+        refreshed = state.control_plane.retry_event(event_id, tenant_id=tenant_id)
         if refreshed is None:
             raise HTTPException(status_code=409, detail="only failed upload items can be retried")
     else:
-        with state.sqlite.transaction() as conn:
+        with state.control_plane.transaction() as conn:
             conn.execute(
                 "UPDATE events SET status = 'RECEIVED', error_message = NULL, "
                 "retry_count = retry_count + 1, processed_at = NULL "
                 "WHERE event_id = ? AND tenant_id = ? AND status = 'FAILED'",
                 (event_id, tenant_id),
             )
-    state.sqlite.requeue_bulk_job(job_id, tenant_id=tenant_id)
-    refreshed = state.sqlite.get_event(event_id, tenant_id=tenant_id) if not (
-        hasattr(state.sqlite, "retry_event") and state.cfg.temporal.enabled
-    ) else refreshed
+    state.control_plane.requeue_bulk_job(job_id, tenant_id=tenant_id)
+    refreshed = (
+        state.control_plane.get_event(event_id, tenant_id=tenant_id)
+        if not (hasattr(state.control_plane, "retry_event") and state.cfg.temporal.enabled)
+        else refreshed
+    )
     if refreshed is None:  # defensive: the event was checked above
         raise HTTPException(status_code=404, detail="event not found")
     return _bulk_event_response(state, refreshed, tenant_id=tenant_id)
@@ -283,7 +287,10 @@ def _infer_format(filename: str) -> Literal["jsonl", "csv", "zip"] | None:
 
 
 def _parse_jsonl(
-    raw: bytes, *, default_session_id: str | None, source: str,
+    raw: bytes,
+    *,
+    default_session_id: str | None,
+    source: str,
 ) -> tuple[list[_Accepted], list[BulkRejectedRow]]:
     accepted: list[_Accepted] = []
     rejected: list[BulkRejectedRow] = []
@@ -311,7 +318,10 @@ def _parse_jsonl(
 
 
 def _parse_csv(
-    raw: bytes, *, default_session_id: str | None, source: str,
+    raw: bytes,
+    *,
+    default_session_id: str | None,
+    source: str,
 ) -> tuple[list[_Accepted], list[BulkRejectedRow]]:
     text = raw.decode("utf-8-sig")
     accepted: list[_Accepted] = []
@@ -333,7 +343,11 @@ def _parse_csv(
 
 
 def _parse_zip(
-    raw: bytes, *, job_id: str, default_session_id: str | None, source: str,
+    raw: bytes,
+    *,
+    job_id: str,
+    default_session_id: str | None,
+    source: str,
 ) -> tuple[list[_Accepted], list[BulkRejectedRow], list[CodeSourceFile]]:
     accepted: list[_Accepted] = []
     rejected: list[BulkRejectedRow] = []
@@ -375,7 +389,7 @@ def _parse_zip(
                         content=f"Uploaded document: {name}", turn_idx=(logical_idx - 1) * 2
                     ),
                     assistant=schemas.TurnContent(
-                        content=content[:schemas.MAX_CONTENT_LENGTH],
+                        content=content[: schemas.MAX_CONTENT_LENGTH],
                         turn_idx=(logical_idx - 1) * 2 + 1,
                     ),
                 ),
@@ -414,12 +428,18 @@ def _accept_mapping(
 
 
 def _request_from_mapping(
-    data: dict[str, Any], *, logical_idx: int, default_session_id: str | None, source: str,
+    data: dict[str, Any],
+    *,
+    logical_idx: int,
+    default_session_id: str | None,
+    source: str,
 ) -> schemas.IngestRequest:
     if data.get("turn_pair") or data.get("turn_group"):
         payload = {
             **data,
-            "session_id": data.get("session_id") or default_session_id or f"bulk-session-{logical_idx}",
+            "session_id": data.get("session_id")
+            or default_session_id
+            or f"bulk-session-{logical_idx}",
             "source": data.get("source") or source,
         }
         req = schemas.IngestRequest.model_validate(payload)
@@ -439,7 +459,9 @@ def _request_from_mapping(
         source=data.get("source") or source,
         turn_pair=schemas.TurnPair(
             user=schemas.TurnContent(content=str(user), turn_idx=(logical_idx - 1) * 2),
-            assistant=schemas.TurnContent(content=str(assistant), turn_idx=(logical_idx - 1) * 2 + 1),
+            assistant=schemas.TurnContent(
+                content=str(assistant), turn_idx=(logical_idx - 1) * 2 + 1
+            ),
         ),
     )
 
@@ -457,14 +479,16 @@ def _refresh_bulk_job_status(state: Any, job: dict[str, Any], *, tenant_id: str)
         return
     event_ids = list(job.get("event_ids") or [])
     if not event_ids:
-        code_items = state.sqlite.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
+        code_items = state.control_plane.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
         if any(item.get("status") == "FAILED" for item in code_items):
             _set_bulk_job_terminal(state, job, "FAILED", tenant_id=tenant_id)
         elif code_items or int(job.get("accepted_count") or 0) == 0:
             _set_bulk_job_terminal(state, job, "COMPLETE", tenant_id=tenant_id)
         return
 
-    events = [state.sqlite.get_event(event_id, tenant_id=tenant_id) for event_id in event_ids]
+    events = [
+        state.control_plane.get_event(event_id, tenant_id=tenant_id) for event_id in event_ids
+    ]
     if any(event is None for event in events):
         _set_bulk_job_terminal(state, job, "FAILED", tenant_id=tenant_id)
         return
@@ -476,12 +500,12 @@ def _refresh_bulk_job_status(state: Any, job: dict[str, Any], *, tenant_id: str)
     # least one event is claimed or reaches an intermediate ingest state, the
     # Admin UI should show real progress rather than a misleading QUEUED label.
     if statuses & {"PROCESSING", "GATED_STORE", "INDEXED"}:
-        state.sqlite.mark_bulk_job_processing(job["job_id"], tenant_id=tenant_id)
+        state.control_plane.mark_bulk_job_processing(job["job_id"], tenant_id=tenant_id)
         job["status"] = "PROCESSING"
         return
     if statuses & {"RECEIVED"}:
         return
-    code_items = state.sqlite.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
+    code_items = state.control_plane.get_bulk_code_items(job["job_id"], tenant_id=tenant_id)
     code_failed = any(item.get("status") == "FAILED" for item in code_items)
     if statuses <= {"COMPLETE", "GATED_SKIP", "INDEXED"} and not code_failed:
         _set_bulk_job_terminal(state, job, "COMPLETE", tenant_id=tenant_id)
@@ -496,8 +520,8 @@ def _set_bulk_job_terminal(
     *,
     tenant_id: str,
 ) -> None:
-    state.sqlite.set_bulk_job_status(job["job_id"], status_text, tenant_id=tenant_id)
-    updated = state.sqlite.get_bulk_job(job["job_id"], tenant_id=tenant_id)
+    state.control_plane.set_bulk_job_status(job["job_id"], status_text, tenant_id=tenant_id)
+    updated = state.control_plane.get_bulk_job(job["job_id"], tenant_id=tenant_id)
     if updated is not None:
         job.update(updated)
     else:
@@ -505,17 +529,20 @@ def _set_bulk_job_terminal(
 
 
 def _bulk_response(
-    data: dict[str, Any], *, state: Any | None = None, tenant_id: str | None = None,
+    data: dict[str, Any],
+    *,
+    state: Any | None = None,
+    tenant_id: str | None = None,
 ) -> BulkJobResponse:
     events: list[BulkEventResponse] = []
     code_items: list[BulkCodeItemResponse] = []
     project_uri = data.get("project_uri")
     if state is not None and tenant_id is not None:
         for event_id in data.get("event_ids", []):
-            event = state.sqlite.get_event(event_id, tenant_id=tenant_id)
+            event = state.control_plane.get_event(event_id, tenant_id=tenant_id)
             if event is not None:
                 events.append(_bulk_event_response(state, event, tenant_id=tenant_id))
-        code_rows = state.sqlite.get_bulk_code_items(data["job_id"], tenant_id=tenant_id)
+        code_rows = state.control_plane.get_bulk_code_items(data["job_id"], tenant_id=tenant_id)
         code_items = [
             BulkCodeItemResponse(
                 path=row["path"],
@@ -552,7 +579,7 @@ def _bulk_response(
 
 
 def _bulk_event_response(state: Any, event: dict[str, Any], *, tenant_id: str) -> BulkEventResponse:
-    outbox = state.sqlite.get_fs_outbox(event["event_id"], tenant_id=tenant_id)
+    outbox = state.control_plane.get_fs_outbox(event["event_id"], tenant_id=tenant_id)
     return BulkEventResponse(
         event_id=event["event_id"],
         label=_event_label(event),
@@ -566,7 +593,7 @@ def _bulk_event_response(state: Any, event: dict[str, Any], *, tenant_id: str) -
 
 
 def _timestamp_string(value: object | None) -> str | None:
-    """Normalize SQLite text and PostgreSQL datetime values for API output."""
+    """Normalize PostgreSQL datetime values for API output."""
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -587,7 +614,7 @@ def _event_label(event: dict[str, Any]) -> str:
     content = str(user.get("content") or "").strip()
     prefix = "Uploaded document: "
     if content.startswith(prefix):
-        return content[len(prefix):].strip() or "Uploaded document"
+        return content[len(prefix) :].strip() or "Uploaded document"
     if content:
         return content[:100]
     return f"Upload item {event['event_id']}"

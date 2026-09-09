@@ -29,14 +29,14 @@ from engram.models.core import CoreModelProvider
 from engram.models.frontier import FrontierLLMProvider
 
 _OPENAI_COMPAT_BASES: dict[str, str | None] = {
-    "openai":         None,  # default client endpoint
-    "openai_compat":  None,  # requires explicit api_base in config
-    "ollama":         "http://localhost:11434/v1",
-    "groq":           "https://api.groq.com/openai/v1",
-    "gemini":         "https://generativelanguage.googleapis.com/v1beta/openai",
-    "openrouter":     "https://openrouter.ai/api/v1",
-    "together":       "https://api.together.xyz/v1",
-    "deepseek":       "https://api.deepseek.com",
+    "openai": None,  # default client endpoint
+    "openai_compat": None,  # requires explicit api_base in config
+    "ollama": "http://localhost:11434/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "together": "https://api.together.xyz/v1",
+    "deepseek": "https://api.deepseek.com",
 }
 
 
@@ -52,15 +52,19 @@ def build_core_provider(cfg: CoreModelConfig) -> CoreModelProvider:
     provider = cfg.provider.lower()
     if provider == "local":
         from engram.models.providers.local_provider import LocalCoreProvider
+
         return LocalCoreProvider(cfg)
     if provider == "ollama_cloud":
         from engram.models.providers.ollama_cloud import OllamaCloudCoreProvider
+
         return OllamaCloudCoreProvider(_patch_ollama_cloud_core(cfg))
     if provider == "openai_responses":
         from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
+
         return OpenAIResponsesCoreProvider(cfg)
     if provider in _OPENAI_COMPAT_BASES:
         from engram.models.providers.openai_compat import OpenAICompatCoreProvider
+
         # Swap in the resolved base URL without mutating the caller's config.
         patched = cfg.model_copy(update={"api_base": _resolve_base(provider, cfg.api_base)})
         return OpenAICompatCoreProvider(patched)
@@ -74,12 +78,15 @@ def build_frontier_provider(cfg: FrontierLlmConfig) -> FrontierLLMProvider:
     provider = cfg.provider.lower()
     if provider == "ollama_cloud":
         from engram.models.providers.ollama_cloud import OllamaCloudFrontierProvider
+
         return OllamaCloudFrontierProvider(_patch_ollama_cloud_frontier(cfg))
     if provider == "openai_responses":
         from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
         return OpenAIResponsesFrontierProvider(cfg)
     if provider in _OPENAI_COMPAT_BASES:
         from engram.models.providers.openai_compat import OpenAICompatFrontierProvider
+
         configured_base = getattr(cfg, "api_base", None)
         base = _resolve_base(provider, configured_base)
         patched = cfg.model_copy(update={"api_base": base})
@@ -91,7 +98,8 @@ def build_frontier_provider(cfg: FrontierLlmConfig) -> FrontierLLMProvider:
 
 
 def build_providers(
-    core_cfg: CoreModelConfig, frontier_cfg: FrontierLlmConfig,
+    core_cfg: CoreModelConfig,
+    frontier_cfg: FrontierLlmConfig,
 ) -> tuple[CoreModelProvider, FrontierLLMProvider]:
     """Single-call helper used by `engram.deps.build_state`."""
     return build_core_provider(core_cfg), build_frontier_provider(frontier_cfg)
@@ -106,17 +114,21 @@ def _ollama_cloud_key(configured_key: str | None) -> str | None:
 
 
 def _patch_ollama_cloud_core(cfg: CoreModelConfig) -> CoreModelConfig:
-    return cfg.model_copy(update={
-        "api_base": _ollama_cloud_base(cfg.api_base),
-        "api_key": _ollama_cloud_key(cfg.api_key),
-    })
+    return cfg.model_copy(
+        update={
+            "api_base": _ollama_cloud_base(cfg.api_base),
+            "api_key": _ollama_cloud_key(cfg.api_key),
+        }
+    )
 
 
 def _patch_ollama_cloud_frontier(cfg: FrontierLlmConfig) -> FrontierLlmConfig:
-    return cfg.model_copy(update={
-        "api_base": _ollama_cloud_base(cfg.api_base),
-        "api_key": _ollama_cloud_key(cfg.api_key),
-    })
+    return cfg.model_copy(
+        update={
+            "api_base": _ollama_cloud_base(cfg.api_base),
+            "api_key": _ollama_cloud_key(cfg.api_key),
+        }
+    )
 
 
 __all__ = [

@@ -62,8 +62,11 @@ class _OllamaCloudBase:
 
     @resilient(
         breaker="ollama_cloud_chat",
-        failure_threshold=5, cool_down=30.0, max_attempts=3,
-        initial_delay=0.5, max_delay=8.0,
+        failure_threshold=5,
+        cool_down=30.0,
+        max_attempts=3,
+        initial_delay=0.5,
+        max_delay=8.0,
         retry_on=_RETRYABLE,
         log_context="ollama_cloud.chat",
     )

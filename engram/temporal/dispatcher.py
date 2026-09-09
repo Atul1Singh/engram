@@ -53,9 +53,7 @@ def build_maintenance_schedules(cfg: EngramConfig) -> dict[str, Schedule]:
             spec=ScheduleSpec(
                 intervals=[
                     ScheduleIntervalSpec(
-                        every=timedelta(
-                            seconds=cfg.event_ledger.reconciliation_interval_seconds
-                        )
+                        every=timedelta(seconds=cfg.event_ledger.reconciliation_interval_seconds)
                     )
                 ]
             ),
@@ -71,9 +69,7 @@ def build_maintenance_schedules(cfg: EngramConfig) -> dict[str, Schedule]:
         spec=ScheduleSpec(
             intervals=[
                 ScheduleIntervalSpec(
-                    every=timedelta(
-                        seconds=cfg.event_ledger.stale_overview_scan_interval_seconds
-                    )
+                    every=timedelta(seconds=cfg.event_ledger.stale_overview_scan_interval_seconds)
                 )
             ]
         ),
@@ -125,8 +121,8 @@ _WORKFLOWS: dict[str, Any] = {
 
 async def run() -> None:
     cfg = get_config()
-    if not cfg.temporal.enabled or cfg.event_ledger.backend != "postgres":
-        raise RuntimeError("Temporal dispatcher requires temporal.enabled and Postgres control plane")
+    if not cfg.temporal.enabled:
+        raise RuntimeError("Temporal dispatcher requires temporal.enabled")
     if not cfg.event_ledger.dsn:
         raise RuntimeError("Temporal dispatcher requires event_ledger.dsn")
     store = PostgresStore(

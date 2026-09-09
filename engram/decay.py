@@ -27,9 +27,9 @@ class DecayPreset:
 
 
 PRESETS: dict[str, DecayPreset] = {
-    "personal_conversation": DecayPreset(0.40, 0.30, 0.30, 0.01),   # ~69 days
-    "coding_agent":          DecayPreset(0.40, 0.50, 0.10, 0.05),   # ~14 days
-    "knowledge_base":        DecayPreset(0.20, 0.30, 0.50, 0.005),  # ~138 days
+    "personal_conversation": DecayPreset(0.40, 0.30, 0.30, 0.01),  # ~69 days
+    "coding_agent": DecayPreset(0.40, 0.50, 0.10, 0.05),  # ~14 days
+    "knowledge_base": DecayPreset(0.20, 0.30, 0.50, 0.005),  # ~138 days
 }
 
 
@@ -48,16 +48,13 @@ def compute_weight(
     frequency = min(1.0, freq_num / freq_den)
     cent_den = p95_relates_to_degree or 1.0
     centrality = min(1.0, relates_to_degree / cent_den)
-    return (
-        preset.alpha * recency
-        + preset.beta * frequency
-        + preset.gamma * centrality
-    )
+    return preset.alpha * recency + preset.beta * frequency + preset.gamma * centrality
 
 
 # ----------------------------------------------------------------------
 # Daily run
 # ----------------------------------------------------------------------
+
 
 def run_daily(
     neo4j: Any,
@@ -104,6 +101,7 @@ def _days_since(iso_ts: str | None) -> float:
     if not iso_ts:
         return 0.0
     from datetime import datetime, timezone
+
     try:
         then = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
     except ValueError:
@@ -119,8 +117,7 @@ def _compute_percentiles(
 ) -> tuple[float, float]:
     try:
         access_rows = neo4j.run_template(
-            "MATCH (n:Node) WHERE n.status = 'ACTIVE' "
-            "RETURN coalesce(n.access_count, 0) AS v",
+            "MATCH (n:Node) WHERE n.status = 'ACTIVE' RETURN coalesce(n.access_count, 0) AS v",
             {},
         )
         degree_rows = neo4j.run_template(
@@ -181,8 +178,7 @@ def _write_weight(
 ) -> None:
     try:
         neo4j.run_template(
-            "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $uri}) "
-            "SET n.retrieval_weight = $w",
+            "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $uri}) SET n.retrieval_weight = $w",
             {"tenant_id": tenant_id, "uri": source_uri, "w": float(weight)},
         )
     except Exception:

@@ -28,7 +28,7 @@ from engram.models.embeddings import EmbeddingService
 from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.neo4j_store import Neo4jStore
-from engram.storage.sqlite import SqliteStore
+from engram.storage.postgres import PostgresStore
 
 log = logging.getLogger(__name__)
 
@@ -89,9 +89,7 @@ def handle_consolidate_overview(
         path = fs.path_for(curi)
         abs_ = _file_abstract(path) if path.is_file() else _directory_summary(fs, curi)
         children_abstracts.append({"source_uri": curi, "abstract": abs_})
-    children_relations = _collect_relations(
-        neo4j, children_uris, tenant_id=current_tenant_id()
-    )
+    children_relations = _collect_relations(neo4j, children_uris, tenant_id=current_tenant_id())
 
     prompt = prompts.render(
         "overview",
@@ -133,7 +131,7 @@ def handle_consolidate_overview(
 def handle_propagate_overview(
     *,
     node_id: str,
-    sqlite: SqliteStore,
+    control_plane: PostgresStore,
     cfg: ConsolidationConfig,
 ) -> None:
     """Enqueue CONSOLIDATE_OVERVIEW for each ancestor up to the root, deduped."""
@@ -142,7 +140,7 @@ def handle_propagate_overview(
     tenant_id = current_tenant_id()
     ancestor = uri_mod.parent_uri(node_id)
     while ancestor is not None:
-        sqlite.enqueue_task(
+        control_plane.enqueue_task(
             node_id=ancestor,
             task_type="CONSOLIDATE_OVERVIEW",
             priority=5,
@@ -161,7 +159,7 @@ _COMPOUND_TOKEN = re.compile(r"\s+and\s+|\s+&\s+", re.IGNORECASE)
 def handle_atomize(
     *,
     node_id: str,
-    sqlite: SqliteStore,
+    control_plane: PostgresStore,
     cfg: ConsolidationConfig,
 ) -> None:
     """Split compound objects/subjects in an extraction into independent triplets.
@@ -170,13 +168,15 @@ def handle_atomize(
     rewrite `extractions.triplets`; for URI form we walk `linked_entities` back
     to events and atomize each.
     """
-    event_ids = _event_ids_for(sqlite, node_id)
+    event_ids = _event_ids_for(control_plane, node_id)
     if not event_ids:
         return
     for event_id in event_ids:
-        row = sqlite.get_conn().execute(
-            "SELECT triplets FROM extractions WHERE event_id = ?", (event_id,)
-        ).fetchone()
+        row = (
+            control_plane.get_conn()
+            .execute("SELECT triplets FROM extractions WHERE event_id = ?", (event_id,))
+            .fetchone()
+        )
         if row is None:
             continue
         triplets: list[dict[str, Any]] = json.loads(row["triplets"])
@@ -191,7 +191,7 @@ def handle_atomize(
                 if piece:
                     atomic.append({**trip, "object": piece})
         if len(atomic) != len(triplets):
-            with sqlite.transaction() as conn:
+            with control_plane.transaction() as conn:
                 conn.execute(
                     "UPDATE extractions SET triplets = ? WHERE event_id = ?",
                     (json.dumps(atomic), event_id),
@@ -201,7 +201,7 @@ def handle_atomize(
 def handle_normalize(
     *,
     node_id: str,
-    sqlite: SqliteStore,
+    control_plane: PostgresStore,
     neo4j: Neo4jStore,
     embed: EmbeddingService,
     cfg: ConsolidationConfig,
@@ -218,11 +218,13 @@ def handle_normalize(
     from engram.relations import vocabulary
 
     vocab = vocabulary()
-    event_ids = _event_ids_for(sqlite, node_id)
+    event_ids = _event_ids_for(control_plane, node_id)
     for event_id in event_ids:
-        row = sqlite.get_conn().execute(
-            "SELECT triplets FROM extractions WHERE event_id = ?", (event_id,)
-        ).fetchone()
+        row = (
+            control_plane.get_conn()
+            .execute("SELECT triplets FROM extractions WHERE event_id = ?", (event_id,))
+            .fetchone()
+        )
         if row is None:
             continue
         triplets: list[dict[str, Any]] = json.loads(row["triplets"])
@@ -239,7 +241,7 @@ def handle_normalize(
                 canon_rel = vocab.canonicalise(rel, embed)
                 if canon_rel and canon_rel != rel:
                     trip["relation_canonical"] = canon_rel
-        with sqlite.transaction() as conn:
+        with control_plane.transaction() as conn:
             conn.execute(
                 "UPDATE extractions SET triplets = ? WHERE event_id = ?",
                 (json.dumps(triplets), event_id),
@@ -281,22 +283,22 @@ def handle_temporalize(
 def handle_integrate(
     *,
     node_id: str,
-    sqlite: SqliteStore,
+    control_plane: PostgresStore,
     cfg: ConsolidationConfig,
 ) -> None:
     """Requeue affected events so indexing replays with revised extraction data.
 
-    ATOMIZE/NORMALIZE/TEMPORALIZE mutate SQLite-side data; INTEGRATE reruns
+    ATOMIZE/NORMALIZE/TEMPORALIZE mutate control-plane data; INTEGRATE reruns
     step 6 (KG index update) for each affected event. The store operation also
     creates a new Temporal workflow generation when PostgreSQL is active.
     """
-    event_ids = _event_ids_for(sqlite, node_id)
+    event_ids = _event_ids_for(control_plane, node_id)
     for event_id in event_ids:
         # Prevent the ingest recovery fast-path from treating this as a
         # step-7-only replay; normalized triplets must be indexed again.
-        if sqlite.get_fs_outbox(event_id) is not None:
-            sqlite.fs_outbox_mark(event_id, "WRITTEN")
-        sqlite.requeue_event(event_id, increment_retry=False)
+        if control_plane.get_fs_outbox(event_id) is not None:
+            control_plane.fs_outbox_mark(event_id, "WRITTEN")
+        control_plane.requeue_event(event_id, increment_retry=False)
 
 
 def handle_unmerge(
@@ -304,7 +306,7 @@ def handle_unmerge(
     node_id: str,
     fs: FilesystemStore,
     neo4j: Neo4jStore,
-    sqlite: SqliteStore,
+    control_plane: PostgresStore,
     core: CoreModelProvider,
     embed: EmbeddingService,
     cfg: ConsolidationConfig,
@@ -319,19 +321,23 @@ def handle_unmerge(
 
     tenant_id = current_tenant_id()
     result = do_unmerge(
-        fs=fs, neo4j=neo4j, sqlite=sqlite, core=core, embed=embed,
+        fs=fs,
+        neo4j=neo4j,
+        control_plane=control_plane,
+        core=core,
+        embed=embed,
         merged_uri=node_id,
     )
     for uri in [result.merged_uri, *result.split_uris]:
         parent = uri_mod.parent_uri(uri)
         if parent:
-            sqlite.enqueue_task(
+            control_plane.enqueue_task(
                 node_id=parent,
                 task_type="CONSOLIDATE_OVERVIEW",
                 priority=5,
                 tenant_id=tenant_id,
             )
-            sqlite.enqueue_task(
+            control_plane.enqueue_task(
                 node_id=parent,
                 task_type="REGENERATE_MANIFEST",
                 priority=5,
@@ -343,11 +349,12 @@ def handle_unmerge(
 # Helpers for atomize / normalize / integrate
 # ----------------------------------------------------------------------
 
-def _event_ids_for(sqlite: SqliteStore, node_id: str) -> list[str]:
+
+def _event_ids_for(control_plane: PostgresStore, node_id: str) -> list[str]:
     """Resolve `node_id` to the list of contributing event_ids."""
     if node_id.startswith("evt-"):
         return [node_id]
-    conn = sqlite.get_conn()
+    conn = control_plane.get_conn()
     rows = conn.execute(
         "SELECT DISTINCT event_id FROM linked_entities "
         "WHERE subject_node_id = ? OR object_node_id = ?",
@@ -360,7 +367,10 @@ def _canonicalise(neo4j: Neo4jStore, embed: EmbeddingService, name: str) -> str 
     vec = embed.embed(name)
     try:
         hits = neo4j.vector_search(
-            vec, k=3, uri_prefix="mem://user/entities/", dormant_floor=0.0,
+            vec,
+            k=3,
+            uri_prefix="mem://user/entities/",
+            dormant_floor=0.0,
         )
     except Exception:
         return None
@@ -372,9 +382,7 @@ def _canonicalise(neo4j: Neo4jStore, embed: EmbeddingService, name: str) -> str 
     return None
 
 
-_DATE_RE = re.compile(
-    r"\b(?P<year>20\d{2})-(?P<month>\d{2})-(?P<day>\d{2})\b"
-)
+_DATE_RE = re.compile(r"\b(?P<year>20\d{2})-(?P<month>\d{2})-(?P<day>\d{2})\b")
 
 
 def _extract_iso_date(text: str) -> str | None:

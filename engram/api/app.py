@@ -100,20 +100,22 @@ async def _lifespan(app: FastAPI):
         return
 
     redis_url = (
-        state.cfg.session_cache.redis_url
-        if state.cfg.session_cache.backend == "redis"
-        else None
+        state.cfg.session_cache.redis_url if state.cfg.session_cache.backend == "redis" else None
     )
 
     # Production Temporal deployments keep all durable work out of API
-    # processes.  The legacy workers remain available behind this flag for
-    # local SQLite development and a controlled rollback path.
+    # processes. The PostgreSQL polling workers remain available when Temporal
+    # is intentionally disabled.
     legacy_workers = not state.cfg.temporal.enabled
 
     if legacy_workers and state.cfg.consolidation.poll_interval_seconds > 0:
         cons_ctx = ConsolidationContext(
-            cfg=state.cfg, sqlite=state.sqlite, fs=state.fs, neo4j=state.neo4j,
-            core=state.core, embed=state.embed,
+            cfg=state.cfg,
+            control_plane=state.control_plane,
+            fs=state.fs,
+            neo4j=state.neo4j,
+            core=state.core,
+            embed=state.embed,
             overview_cache=state.overview_cache,
         )
         _cons_handle = start_consolidation(cons_ctx, redis_url=redis_url)
@@ -121,15 +123,21 @@ async def _lifespan(app: FastAPI):
 
     if legacy_workers and state.cfg.event_ledger.reconciliation_interval_seconds > 0:
         rec_ctx = ReconciliationContext(
-            cfg=state.cfg, sqlite=state.sqlite, neo4j=state.neo4j,
+            cfg=state.cfg,
+            control_plane=state.control_plane,
+            neo4j=state.neo4j,
         )
         _recon_handle = start_reconciliation(rec_ctx, redis_url=redis_url)
         log.info("reconciliation worker started (leased=%s)", bool(redis_url))
 
     if legacy_workers:
         _ingest_worker = start_durable_ingest(
-            cfg=state.cfg, sqlite=state.sqlite, fs=state.fs, neo4j=state.neo4j,
-            core=state.core, embed=state.embed,
+            cfg=state.cfg,
+            control_plane=state.control_plane,
+            fs=state.fs,
+            neo4j=state.neo4j,
+            core=state.core,
+            embed=state.embed,
             max_concurrent=state.cfg.consolidation.max_concurrent_tasks,
             poll_interval_seconds=1.0,
         )
@@ -169,11 +177,7 @@ def _install_middleware() -> None:
         RateLimitMiddleware,
         query_per_min=cfg.api.rate_limit_query_per_minute,
         ingest_per_min=cfg.api.rate_limit_ingest_per_minute,
-        redis_url=(
-            cfg.session_cache.redis_url
-            if cfg.session_cache.backend == "redis"
-            else None
-        ),
+        redis_url=(cfg.session_cache.redis_url if cfg.session_cache.backend == "redis" else None),
     )
     app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(RequestIdMiddleware)
@@ -196,11 +200,12 @@ app.include_router(admin_ui_routes.admin_router)
 # Observability
 # ----------------------------------------------------------------------
 
+
 @app.get("/metrics", include_in_schema=False)
 def metrics_endpoint() -> PlainTextResponse:
     try:
         state = get_state()
-        metrics_mod.consolidation_queue_depth.set(state.sqlite.queue_depth())
+        metrics_mod.consolidation_queue_depth.set(state.control_plane.queue_depth())
         kg_counts = _kg_counts_safe(state)
         if kg_counts:
             metrics_mod.kg_node_count.set(kg_counts["nodes"])
@@ -224,13 +229,13 @@ def _kg_counts_safe(state: AppState) -> dict[str, int] | None:
         return None
     if not rows:
         return None
-    return {"nodes": int(rows[0].get("nodes", 0)),
-            "edges": int(rows[0].get("edges", 0))}
+    return {"nodes": int(rows[0].get("nodes", 0)), "edges": int(rows[0].get("edges", 0))}
 
 
 # ----------------------------------------------------------------------
 # Health — liveness vs readiness split
 # ----------------------------------------------------------------------
+
 
 @app.get("/livez", include_in_schema=False)
 def livez() -> PlainTextResponse:
@@ -252,9 +257,7 @@ def readyz() -> JSONResponse:
     try:
         state = get_state()
     except Exception as err:
-        return JSONResponse(
-            {"status": "not_ready", "reason": str(err)[:500]}, status_code=503
-        )
+        return JSONResponse({"status": "not_ready", "reason": str(err)[:500]}, status_code=503)
     components = {
         "control_plane": _control_plane_ready(state),
         "neo4j": state.neo4j.ping(),
@@ -280,9 +283,7 @@ def health() -> schemas.HealthResponse:
         state = get_state()
     except Exception:
         log.exception("failed to build app state")
-        return schemas.HealthResponse(
-            status="unavailable", components={"startup": False}
-        )
+        return schemas.HealthResponse(status="unavailable", components={"startup": False})
     components["control_plane"] = _control_plane_ready(state)
     components["neo4j"] = state.neo4j.ping()
     components["redis"] = state.session_cache.ping()
@@ -292,9 +293,9 @@ def health() -> schemas.HealthResponse:
 
 
 def _control_plane_ready(state: AppState) -> bool:
-    """Check the configured SQLite/PostgreSQL control plane with a cheap query."""
+    """Check the PostgreSQL control plane with a cheap query."""
     try:
-        return state.sqlite.get_conn().execute("SELECT 1").fetchone() is not None
+        return state.control_plane.get_conn().execute("SELECT 1").fetchone() is not None
     except Exception:
         return False
 
@@ -320,16 +321,16 @@ def get_config_endpoint() -> schemas.ConfigResponse:
 # Ingest (§11.3)
 # ----------------------------------------------------------------------
 
-@app.post(
-    "/api/v1/ingest", response_model=schemas.IngestResponse, dependencies=[AuthDep]
-)
+
+@app.post("/api/v1/ingest", response_model=schemas.IngestResponse, dependencies=[AuthDep])
 def ingest(req: schemas.IngestRequest) -> JSONResponse:
     """Durable ingest: synchronously commit to the configured control plane.
 
     Production creates the PostgreSQL event and Temporal dispatch outbox in
-    one transaction. SQLite development uses the legacy durable poller.
+    one transaction. Non-Temporal deployments use the PostgreSQL durable poller.
     """
     from engram.tenancy import current_tenant_id
+
     state = get_state()
     tid = current_tenant_id()
     _check_backpressure(state, tenant_id=tid)
@@ -337,9 +338,13 @@ def ingest(req: schemas.IngestRequest) -> JSONResponse:
     user_idx = pair.user.turn_idx or 0
     asst_idx = pair.assistant.turn_idx or (user_idx + 1)
     pid = pair_id_fn(req.session_id or "stateless", user_idx, asst_idx)
-    event_id, _ = state.sqlite.record_event(
-        pair_id=pid, session_id=req.session_id, source=req.source,
-        event_type="INGEST", payload=req.model_dump(), tenant_id=tid,
+    event_id, _ = state.control_plane.record_event(
+        pair_id=pid,
+        session_id=req.session_id,
+        source=req.source,
+        event_type="INGEST",
+        payload=req.model_dump(),
+        tenant_id=tid,
     )
     response = schemas.IngestResponse(event_id=event_id, pair_id=pid, status="RECEIVED")
     return JSONResponse(content=response.model_dump(), status_code=status.HTTP_202_ACCEPTED)
@@ -352,6 +357,7 @@ def ingest(req: schemas.IngestRequest) -> JSONResponse:
 )
 def ingest_batch(batch: list[schemas.IngestRequest]) -> JSONResponse:
     from engram.tenancy import current_tenant_id
+
     if len(batch) > 100:
         raise HTTPException(status_code=400, detail="max batch size is 100")
     state = get_state()
@@ -363,9 +369,13 @@ def ingest_batch(batch: list[schemas.IngestRequest]) -> JSONResponse:
         user_idx = pair.user.turn_idx or 0
         asst_idx = pair.assistant.turn_idx or (user_idx + 1)
         pid = pair_id_fn(req.session_id or "stateless", user_idx, asst_idx)
-        event_id, _ = state.sqlite.record_event(
-            pair_id=pid, session_id=req.session_id, source=req.source,
-            event_type="INGEST", payload=req.model_dump(), tenant_id=tid,
+        event_id, _ = state.control_plane.record_event(
+            pair_id=pid,
+            session_id=req.session_id,
+            source=req.source,
+            event_type="INGEST",
+            payload=req.model_dump(),
+            tenant_id=tid,
         )
         results.append({"event_id": event_id, "pair_id": pid, "status": "RECEIVED"})
     return JSONResponse(content=results, status_code=status.HTTP_202_ACCEPTED)
@@ -373,7 +383,7 @@ def ingest_batch(batch: list[schemas.IngestRequest]) -> JSONResponse:
 
 def _check_backpressure(state: AppState, *, tenant_id: str | None = None) -> None:
     max_backlog = state.cfg.consolidation.max_backlog
-    depth = state.sqlite.queue_depth(tenant_id=tenant_id)
+    depth = state.control_plane.queue_depth(tenant_id=tenant_id)
     if depth > max_backlog:
         raise HTTPException(
             status_code=503,
@@ -385,6 +395,7 @@ def _check_backpressure(state: AppState, *, tenant_id: str | None = None) -> Non
 # ----------------------------------------------------------------------
 # Query (§11.2) — supports streaming via SSE when stream=true
 # ----------------------------------------------------------------------
+
 
 @app.post("/api/v1/query", dependencies=[AuthDep])
 def query(req: schemas.QueryRequest):
@@ -445,6 +456,7 @@ def _sse_query_stream(ctx, result, req):
       event: done               — final marker
     """
     import json as _json
+
     md = result.retrieval_metadata.to_dict()
     yield f"event: metadata\ndata: {_json.dumps(md)}\n\n"
 
@@ -453,7 +465,7 @@ def _sse_query_stream(ctx, result, req):
         answer = result.answer or ""
         chunk = 200
         for i in range(0, len(answer), chunk):
-            yield f"event: delta\ndata: {_json.dumps({'text': answer[i:i+chunk]})}\n\n"
+            yield f"event: delta\ndata: {_json.dumps({'text': answer[i : i + chunk]})}\n\n"
     except Exception as err:
         log.exception("streaming failed")
         yield f"event: error\ndata: {_json.dumps({'error': str(err)})}\n\n"

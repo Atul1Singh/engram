@@ -1,10 +1,4 @@
-"""PostgreSQL implementation of Engram's durable control plane.
-
-The public methods deliberately mirror :class:`SqliteStore` so callers can
-move to Postgres without changing ingest semantics.  The compatibility cursor
-also lets the few legacy read-only SQL call sites keep their SQLite ``?``
-placeholders while the migration to repository methods happens incrementally.
-"""
+"""PostgreSQL implementation of Engram's durable control plane."""
 
 from __future__ import annotations
 
@@ -16,10 +10,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from engram.storage.sqlite import SqliteStore
+from engram.storage.control_plane import ControlPlaneQueries
 from engram.tenancy import DEFAULT_TENANT_ID
 
-try:  # Do not make the SQLite-only test suite require a Postgres driver.
+try:
     import psycopg
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
@@ -113,9 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_dispatches_pending
 
 
 def _sql(sql: str) -> str:
-    """Translate the small SQLite dialect subset used by legacy callers."""
-    sql = sql.replace("datetime('now')", "CURRENT_TIMESTAMP")
-    sql = sql.replace("INSERT OR IGNORE", "INSERT")
+    """Normalize internal portable SQL to psycopg parameter syntax."""
     sql = re.sub(r"\?", "%s", sql)
     return sql
 
@@ -150,12 +142,8 @@ class _Connection:
         return _Cursor(cur)
 
 
-class PostgresStore(SqliteStore):
-    """Production control plane backed by PostgreSQL.
-
-    ``SqliteStore`` supplies compatible query helpers; methods with SQLite
-    conflict syntax or locking semantics are overridden below.
-    """
+class PostgresStore(ControlPlaneQueries):
+    """Production control plane backed exclusively by PostgreSQL."""
 
     def __init__(
         self,
@@ -224,9 +212,7 @@ class PostgresStore(SqliteStore):
                 (event_id, pair_id, tenant_id, session_id, source, event_type, json.dumps(payload)),
             ).fetchone()
             if row:
-                self._enqueue_dispatch_in_tx(
-                    conn, "INGEST", event_id, tenant_id, generation=1
-                )
+                self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=1)
                 return event_id, True
             existing = conn.execute(
                 "SELECT event_id FROM events WHERE tenant_id = ? AND pair_id = ?",
@@ -241,14 +227,13 @@ class PostgresStore(SqliteStore):
                 "UPDATE events SET status = 'RECEIVED', error_message = NULL, "
                 "retry_count = retry_count + 1, processed_at = NULL "
                 "WHERE event_id = ? AND tenant_id = ? AND status = 'FAILED' "
-                "RETURNING retry_count", (event_id, tenant_id),
+                "RETURNING retry_count",
+                (event_id, tenant_id),
             ).fetchone()
             if row is None:
                 return None
             generation = self._next_dispatch_generation_in_tx(conn, "INGEST", event_id)
-            self._enqueue_dispatch_in_tx(
-                conn, "INGEST", event_id, tenant_id, generation=generation
-            )
+            self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=generation)
         return self.get_event(event_id, tenant_id=tenant_id)
 
     def requeue_event(
@@ -304,9 +289,7 @@ class PostgresStore(SqliteStore):
         dispatch_id = f"dsp-{uuid.uuid4().hex[:16]}"
         prefix = "ingest" if workflow_type == "INGEST" else "consolidation"
         default_queue = (
-            self.ingest_task_queue
-            if workflow_type == "INGEST"
-            else self.consolidation_task_queue
+            self.ingest_task_queue if workflow_type == "INGEST" else self.consolidation_task_queue
         )
         queue = task_queue or default_queue
         workflow_id = f"{prefix}:{aggregate_id}:{generation}"
@@ -356,7 +339,8 @@ class PostgresStore(SqliteStore):
                 "WHERE status = 'PENDING' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT ?) "
                 "UPDATE workflow_dispatches d SET status = 'DISPATCHING', attempts = attempts + 1, "
                 "updated_at = CURRENT_TIMESTAMP FROM picked WHERE d.dispatch_id = picked.dispatch_id "
-                "RETURNING d.*", (limit,),
+                "RETURNING d.*",
+                (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -430,9 +414,7 @@ class PostgresStore(SqliteStore):
             ).fetchall()
             for event in events:
                 event_id = str(event["event_id"])
-                generation = self._next_dispatch_generation_in_tx(
-                    conn, "INGEST", event_id
-                )
+                generation = self._next_dispatch_generation_in_tx(conn, "INGEST", event_id)
                 if self._enqueue_dispatch_in_tx(
                     conn,
                     "INGEST",
@@ -454,9 +436,7 @@ class PostgresStore(SqliteStore):
             ).fetchall()
             for task in tasks:
                 task_id = str(task["task_id"])
-                generation = self._next_dispatch_generation_in_tx(
-                    conn, "CONSOLIDATION", task_id
-                )
+                generation = self._next_dispatch_generation_in_tx(conn, "CONSOLIDATION", task_id)
                 if self._enqueue_dispatch_in_tx(
                     conn,
                     "CONSOLIDATION",
@@ -507,8 +487,15 @@ class PostgresStore(SqliteStore):
                     counts["consolidation"] += 1
         return counts
 
-    def save_extraction(self, event_id: str, resolved_text: str, triplets: list[dict[str, Any]],
-                        l0_abstract: str, *, tenant_id: str = DEFAULT_TENANT_ID) -> None:
+    def save_extraction(
+        self,
+        event_id: str,
+        resolved_text: str,
+        triplets: list[dict[str, Any]],
+        l0_abstract: str,
+        *,
+        tenant_id: str = DEFAULT_TENANT_ID,
+    ) -> None:
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO extractions (event_id, tenant_id, resolved_text, triplets, l0_abstract) "
@@ -518,8 +505,9 @@ class PostgresStore(SqliteStore):
                 (event_id, tenant_id, resolved_text, json.dumps(triplets), l0_abstract),
             )
 
-    def fs_outbox_write(self, event_id: str, source_uri: str, *,
-                        tenant_id: str = DEFAULT_TENANT_ID) -> None:
+    def fs_outbox_write(
+        self, event_id: str, source_uri: str, *, tenant_id: str = DEFAULT_TENANT_ID
+    ) -> None:
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO fs_outbox (event_id, tenant_id, source_uri, state, written_at) "
@@ -561,8 +549,18 @@ class PostgresStore(SqliteStore):
                 "total_count=EXCLUDED.total_count, accepted_count=EXCLUDED.accepted_count, "
                 "rejected_count=EXCLUDED.rejected_count, rejected_rows=EXCLUDED.rejected_rows, "
                 "event_ids=EXCLUDED.event_ids, completed_at=EXCLUDED.completed_at",
-                (kwargs["job_id"], kwargs["tenant_id"], kwargs["source"], kwargs["filename"],
-                 kwargs["dry_run"], status, kwargs["total_count"], kwargs["accepted_count"],
-                 kwargs["rejected_count"], json.dumps(kwargs["rejected_rows"]),
-                 json.dumps(kwargs["event_ids"]), status != "QUEUED"),
+                (
+                    kwargs["job_id"],
+                    kwargs["tenant_id"],
+                    kwargs["source"],
+                    kwargs["filename"],
+                    kwargs["dry_run"],
+                    status,
+                    kwargs["total_count"],
+                    kwargs["accepted_count"],
+                    kwargs["rejected_count"],
+                    json.dumps(kwargs["rejected_rows"]),
+                    json.dumps(kwargs["event_ids"]),
+                    status != "QUEUED",
+                ),
             )

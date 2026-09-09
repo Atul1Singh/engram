@@ -38,8 +38,8 @@ DEFAULT_MODEL = "kimi-k2.7-code:cloud"
 class JudgeResult:
     correct: bool
     reason: str
-    raw: str = ""          # raw judge text, kept for auditing disagreements
-    judged: bool = True    # False if the judge call failed and we defaulted
+    raw: str = ""  # raw judge text, kept for auditing disagreements
+    judged: bool = True  # False if the judge call failed and we defaulted
 
 
 _NORMAL_SYSTEM = (
@@ -185,10 +185,13 @@ class OllamaJudge:
         # before we give up and flag the row for re-judging.
         last_raw = ""
         for attempt in range(2):
-            user = base_user if attempt == 0 else (
+            user = (
                 base_user
-                + '\n\nReturn ONLY this JSON object and nothing else: '
-                '{"correct": true or false, "reason": "one short sentence"}'
+                if attempt == 0
+                else (
+                    base_user + "\n\nReturn ONLY this JSON object and nothing else: "
+                    '{"correct": true or false, "reason": "one short sentence"}'
+                )
             )
             try:
                 raw = self._chat(system, user)
@@ -201,9 +204,7 @@ class OllamaJudge:
             if parsed is not None:
                 correct, reason = parsed
                 return JudgeResult(correct=correct, reason=reason, raw=raw)
-        return JudgeResult(
-            correct=False, reason="judge-unparseable", raw=last_raw, judged=False
-        )
+        return JudgeResult(correct=False, reason="judge-unparseable", raw=last_raw, judged=False)
 
 
 if __name__ == "__main__":
@@ -211,25 +212,34 @@ if __name__ == "__main__":
     # Needs OLLAMA_API_KEY in the environment.
     cases = [
         # (question, gold, predicted, is_adversarial, expected_correct)
-        ("When did Caroline go to the support group?", "7 May 2023",
-         "She went on May 7th, 2023.", False, True),
-        ("When did Melanie paint a sunrise?", "2022",
-         "In 2021.", False, False),
-        ("What is Caroline's dog's name?", "(unanswerable)",
-         "I don't think that was mentioned in the conversation.", True, True),
-        ("What is Caroline's dog's name?", "(unanswerable)",
-         "Her dog's name is Rex.", True, False),
+        (
+            "When did Caroline go to the support group?",
+            "7 May 2023",
+            "She went on May 7th, 2023.",
+            False,
+            True,
+        ),
+        ("When did Melanie paint a sunrise?", "2022", "In 2021.", False, False),
+        (
+            "What is Caroline's dog's name?",
+            "(unanswerable)",
+            "I don't think that was mentioned in the conversation.",
+            True,
+            True,
+        ),
+        ("What is Caroline's dog's name?", "(unanswerable)", "Her dog's name is Rex.", True, False),
     ]
     with OllamaJudge() as judge:
         passed = 0
         for q, gold, pred, adv, expected in cases:
             r = judge.judge(
-                question=q, gold_answer=gold,
-                predicted_answer=pred, is_adversarial=adv,
+                question=q,
+                gold_answer=gold,
+                predicted_answer=pred,
+                is_adversarial=adv,
             )
             ok = r.correct == expected
             passed += ok
             tag = "PASS" if ok else "FAIL"
-            print(f"[{tag}] correct={r.correct} (expected {expected}) "
-                  f"adv={adv} :: {r.reason}")
+            print(f"[{tag}] correct={r.correct} (expected {expected}) adv={adv} :: {r.reason}")
         print(f"\n{passed}/{len(cases)} self-test cases behaved as expected")

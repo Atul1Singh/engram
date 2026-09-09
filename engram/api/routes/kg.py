@@ -83,9 +83,20 @@ def graph(
     depth: int = Query(default=1, ge=0, le=4),
     limit: int = Query(default=100, ge=1, le=500),
     type: Literal[
-        "ENTITY", "EVENT", "FACT", "DOCUMENT", "DIRECTORY", "SESSION_SUMMARY",
-        "PROJECT", "FILE", "CLASS", "FUNCTION", "METHOD", "EXTERNAL_MODULE",
-    ] | None = Query(default=None),
+        "ENTITY",
+        "EVENT",
+        "FACT",
+        "DOCUMENT",
+        "DIRECTORY",
+        "SESSION_SUMMARY",
+        "PROJECT",
+        "FILE",
+        "CLASS",
+        "FUNCTION",
+        "METHOD",
+        "EXTERNAL_MODULE",
+    ]
+    | None = Query(default=None),
 ) -> GraphResponse:
     state = get_state()
     try:
@@ -97,7 +108,9 @@ def graph(
             tenant_id=current_tenant_id(),
         )
     except AttributeError as err:
-        raise HTTPException(status_code=500, detail="KG backend does not support graph view") from err
+        raise HTTPException(
+            status_code=500, detail="KG backend does not support graph view"
+        ) from err
     except Exception as err:
         raise HTTPException(status_code=503, detail=f"KG graph query failed: {err}") from err
     return GraphResponse(
@@ -157,7 +170,9 @@ def code_node_details(source_uri: str = Query(..., min_length=1)) -> CodeNodeDet
             source_uri=source_uri, tenant_id=current_tenant_id()
         )
     except AttributeError as err:
-        raise HTTPException(status_code=500, detail="KG backend does not support code details") from err
+        raise HTTPException(
+            status_code=500, detail="KG backend does not support code details"
+        ) from err
     except Exception as err:
         raise HTTPException(status_code=503, detail=f"Code details query failed: {err}") from err
     if payload is None:

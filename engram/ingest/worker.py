@@ -1,7 +1,7 @@
 """Ingest worker — write-path pipeline (§5.3, §5.4).
 
 Implements the full seven-step pipeline:
-  1. Event recording (API thread, sync SQLite insert).
+  1. Event recording (API thread, synchronous PostgreSQL insert).
   2. Write-path gate (Core Model).
   3. S-R-O extraction + L0 abstract (Core Model).
   4. Entity linking with disambiguation (Core Model + embeddings).
@@ -35,7 +35,7 @@ from engram.models.core import CoreModelError, CoreModelProvider
 from engram.models.embeddings import EmbeddingService
 from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
-from engram.storage.sqlite import SqliteStore
+from engram.storage.postgres import PostgresStore
 from engram.tenancy import (
     DEFAULT_TENANT_ID,
     Tenant,
@@ -50,7 +50,7 @@ log = logging.getLogger(__name__)
 @dataclass
 class IngestContext:
     cfg: EngramConfig
-    sqlite: SqliteStore
+    control_plane: PostgresStore
     fs: FilesystemStore
     neo4j: Any
     core: CoreModelProvider
@@ -59,7 +59,7 @@ class IngestContext:
 
 def process_event(ctx: IngestContext, event_id: str) -> str:
     """Drive one event through the pipeline. Returns the final status string."""
-    event = ctx.sqlite.get_event(event_id)
+    event = ctx.control_plane.get_event(event_id)
     if event is None:
         raise RuntimeError(f"unknown event_id: {event_id}")
     if event["status"] in {"COMPLETE", "GATED_SKIP"}:
@@ -76,7 +76,7 @@ def process_event(ctx: IngestContext, event_id: str) -> str:
                 status="ACTIVE",
             )
         )
-        outbox = ctx.sqlite.get_fs_outbox(event_id, tenant_id=event_tenant)
+        outbox = ctx.control_plane.get_fs_outbox(event_id, tenant_id=event_tenant)
         if event["status"] == "INDEXED" or (
             event["status"] in {"RECEIVED", "PROCESSING"}
             and outbox is not None
@@ -95,19 +95,20 @@ def _finish_indexed_event(
     """Resume an event that crashed between graph indexing and step 7."""
     if outbox is None or not outbox.get("source_uri"):
         raise RuntimeError(f"indexed event {event_id} has no filesystem outbox row")
-    rows = ctx.sqlite.get_conn().execute(
-        "SELECT subject_node_id, object_node_id FROM linked_entities "
-        "WHERE event_id = ? AND tenant_id = ?",
-        (event_id, tenant_id),
-    ).fetchall()
+    rows = (
+        ctx.control_plane.get_conn()
+        .execute(
+            "SELECT subject_node_id, object_node_id FROM linked_entities "
+            "WHERE event_id = ? AND tenant_id = ?",
+            (event_id, tenant_id),
+        )
+        .fetchall()
+    )
     entity_uris = {
-        str(uri)
-        for row in rows
-        for uri in (row["subject_node_id"], row["object_node_id"])
-        if uri
+        str(uri) for row in rows for uri in (row["subject_node_id"], row["object_node_id"]) if uri
     }
     _enqueue_consolidation(ctx, str(outbox["source_uri"]), sorted(entity_uris))
-    ctx.sqlite.set_event_status(event_id, "COMPLETE", tenant_id=tenant_id)
+    ctx.control_plane.set_event_status(event_id, "COMPLETE", tenant_id=tenant_id)
     return "COMPLETE"
 
 
@@ -117,8 +118,13 @@ def _process_event(ctx: IngestContext, event_id: str, event: dict[str, Any]) -> 
     # Pin the ambient tenant context for every downstream call.
     event_tenant = event.get("tenant_id") or DEFAULT_TENANT_ID
     set_current_tenant(
-        Tenant(tenant_id=event_tenant, display_name=event_tenant,
-               api_key_hashes=[], quotas=TenantQuotas(), status="ACTIVE")
+        Tenant(
+            tenant_id=event_tenant,
+            display_name=event_tenant,
+            api_key_hashes=[],
+            quotas=TenantQuotas(),
+            status="ACTIVE",
+        )
     )
 
     payload = event["payload"]
@@ -129,31 +135,33 @@ def _process_event(ctx: IngestContext, event_id: str, event: dict[str, Any]) -> 
         try:
             gate = _call_gate(ctx, turn_pair, session_summary=payload.get("session_summary"))
         except CoreModelError as err:
-            ctx.sqlite.set_event_status(event_id, "FAILED", error_message=str(err))
+            ctx.control_plane.set_event_status(event_id, "FAILED", error_message=str(err))
             raise
-        metrics_mod.core_model_calls.labels(task="gate_write",
-                                            provider=ctx.cfg.core_model.provider).inc()
+        metrics_mod.core_model_calls.labels(
+            task="gate_write", provider=ctx.cfg.core_model.provider
+        ).inc()
     if not gate.get("store", False):
-        ctx.sqlite.set_event_status(event_id, "GATED_SKIP", error_message=gate.get("reason"))
+        ctx.control_plane.set_event_status(event_id, "GATED_SKIP", error_message=gate.get("reason"))
         return "GATED_SKIP"
-    ctx.sqlite.set_event_status(event_id, "GATED_STORE")
+    ctx.control_plane.set_event_status(event_id, "GATED_STORE")
 
     # --- Step 3: S-R-O extraction + L0 abstract --------------------------
     with _Timed("extract"), tracing.span("ingest.extract", event_id=event_id):
-        existing = ctx.sqlite.get_extraction(event_id)
+        existing = ctx.control_plane.get_extraction(event_id)
         if existing is None:
             extraction = _call_extract(
                 ctx, turn_pair, session_context=payload.get("session_context")
             )
-            ctx.sqlite.save_extraction(
+            ctx.control_plane.save_extraction(
                 event_id=event_id,
                 resolved_text=extraction["resolved_text"],
                 triplets=extraction["triplets"],
                 l0_abstract=extraction["l0_abstract"],
                 tenant_id=event_tenant,
             )
-            metrics_mod.core_model_calls.labels(task="extract",
-                                                provider=ctx.cfg.core_model.provider).inc()
+            metrics_mod.core_model_calls.labels(
+                task="extract", provider=ctx.cfg.core_model.provider
+            ).inc()
         else:
             extraction = existing
 
@@ -163,22 +171,28 @@ def _process_event(ctx: IngestContext, event_id: str, event: dict[str, Any]) -> 
 
     # --- Step 5: Filesystem write (authoritative) ------------------------
     with _Timed("fs_write"), tracing.span("ingest.fs_write", event_id=event_id):
-        episode_uri, _ = _write_episode(
-            ctx, event_id, event["session_id"], extraction
-        )
+        episode_uri, _ = _write_episode(ctx, event_id, event["session_id"], extraction)
         entity_records: list[tuple[str, str, str]] = []
         for slug, display_name, matched_uri in entities:
             if matched_uri:
                 entity_records.append((slug, display_name, matched_uri))
                 continue
             ent_uri = _write_entity(
-                ctx, event_id, event["session_id"], slug, display_name,
+                ctx,
+                event_id,
+                event["session_id"],
+                slug,
+                display_name,
                 extraction["l0_abstract"],
             )
             entity_records.append((slug, display_name, ent_uri))
-        ctx.sqlite.fs_outbox_write(event_id, episode_uri, tenant_id=event_tenant)
+        ctx.control_plane.fs_outbox_write(event_id, episode_uri, tenant_id=event_tenant)
         _record_linked_entities(
-            ctx, event_id, extraction["triplets"], entity_records, tenant_id=event_tenant,
+            ctx,
+            event_id,
+            extraction["triplets"],
+            entity_records,
+            tenant_id=event_tenant,
         )
 
     # --- Step 6: Validate metadata, then dedup/conflict + KG index ------
@@ -188,23 +202,28 @@ def _process_event(ctx: IngestContext, event_id: str, event: dict[str, Any]) -> 
             _index_neo4j(ctx, event_id, episode_uri, extraction, entity_records)
         except Exception as err:
             log.exception("KG index failed for event %s", event_id)
-            ctx.sqlite.fs_outbox_mark(event_id, "INDEX_FAILED", error=str(err))
+            ctx.control_plane.fs_outbox_mark(event_id, "INDEX_FAILED", error=str(err))
             raise
-    ctx.sqlite.fs_outbox_mark(event_id, "INDEXED")
-    ctx.sqlite.set_event_status(event_id, "INDEXED")
+    ctx.control_plane.fs_outbox_mark(event_id, "INDEXED")
+    ctx.control_plane.set_event_status(event_id, "INDEXED")
 
     # --- Step 7: Consolidation enqueue -----------------------------------
-    with _Timed("consolidation_enqueue"), tracing.span(
-        "ingest.consolidation_enqueue", event_id=event_id,
+    with (
+        _Timed("consolidation_enqueue"),
+        tracing.span(
+            "ingest.consolidation_enqueue",
+            event_id=event_id,
+        ),
     ):
         _enqueue_consolidation(ctx, episode_uri, [uri for _, _, uri in entity_records])
-    ctx.sqlite.set_event_status(event_id, "COMPLETE")
+    ctx.control_plane.set_event_status(event_id, "COMPLETE")
     return "COMPLETE"
 
 
 # ----------------------------------------------------------------------
 # Step helpers
 # ----------------------------------------------------------------------
+
 
 class _Timed:
     """Small context manager that records stage latency to Prometheus."""
@@ -311,7 +330,8 @@ def _resolve_entities(
         except Exception:
             log.warning(
                 "entity linker failed for %r; defaulting to new entity",
-                display_name, exc_info=True,
+                display_name,
+                exc_info=True,
             )
             matched_uri = None
         records.append((slug, display_name, matched_uri))
@@ -393,12 +413,10 @@ def _record_linked_entities(
     for idx, trip in enumerate(triplets):
         s_slug = slugify(trip.get("subject", ""), separator="-", lowercase=True)
         o_slug = slugify(trip.get("object", ""), separator="-", lowercase=True)
-        rows.append(
-            (event_id, tenant_id, idx, slug_to_uri.get(s_slug), slug_to_uri.get(o_slug))
-        )
+        rows.append((event_id, tenant_id, idx, slug_to_uri.get(s_slug), slug_to_uri.get(o_slug)))
     if not rows:
         return
-    ctx.sqlite.save_linked_entities(rows)
+    ctx.control_plane.save_linked_entities(rows)
 
 
 def _index_neo4j(
@@ -521,7 +539,7 @@ def _write_low_confidence_fact(
     now: str,
 ) -> str:
     """Persist uncertain triplets as LOW_CONFIDENCE FACT nodes."""
-    event = ctx.sqlite.get_event(event_id) or {}
+    event = ctx.control_plane.get_event(event_id) or {}
     session_id = event.get("session_id")
     rel = str(triplet.get("relation") or "related_to")
     subject = str(triplet.get("subject") or "")
@@ -618,9 +636,12 @@ def _enqueue_consolidation(
             touched.add(parent)
     tid = current_tenant_id()
     for dir_uri in touched:
-        ctx.sqlite.enqueue_task(node_id=dir_uri, task_type="CONSOLIDATE_OVERVIEW",
-                                priority=5, tenant_id=tid)
-        ctx.sqlite.enqueue_task(node_id=dir_uri, task_type="REGENERATE_MANIFEST",
-                                priority=5, tenant_id=tid)
-        ctx.sqlite.enqueue_task(node_id=dir_uri, task_type="PROPAGATE_OVERVIEW",
-                                priority=7, tenant_id=tid)
+        ctx.control_plane.enqueue_task(
+            node_id=dir_uri, task_type="CONSOLIDATE_OVERVIEW", priority=5, tenant_id=tid
+        )
+        ctx.control_plane.enqueue_task(
+            node_id=dir_uri, task_type="REGENERATE_MANIFEST", priority=5, tenant_id=tid
+        )
+        ctx.control_plane.enqueue_task(
+            node_id=dir_uri, task_type="PROPAGATE_OVERVIEW", priority=7, tenant_id=tid
+        )

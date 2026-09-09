@@ -16,9 +16,9 @@ import threading
 
 log = logging.getLogger(__name__)
 
-_DEFAULT_ENCODING = "cl100k_base"      # widely supported chat-model BPE
-_FALLBACK_CHAR_RATIO = 3.5              # chars per token, conservative
-_SAFETY_FACTOR = 1.10                   # fallback scales +10% to stay under budgets
+_DEFAULT_ENCODING = "cl100k_base"  # widely supported chat-model BPE
+_FALLBACK_CHAR_RATIO = 3.5  # chars per token, conservative
+_SAFETY_FACTOR = 1.10  # fallback scales +10% to stay under budgets
 
 _lock = threading.Lock()
 

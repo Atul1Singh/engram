@@ -145,7 +145,9 @@ def resilient(
                 state.record_failure()
                 log.warning(
                     "resilient call %s exhausted retries (breaker=%s): %s",
-                    log_context or fn.__name__, breaker, err,
+                    log_context or fn.__name__,
+                    breaker,
+                    err,
                 )
                 raise
             except Exception:

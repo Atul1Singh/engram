@@ -20,8 +20,8 @@ from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.memory_kg import InMemoryKnowledgeGraph
 from engram.storage.neo4j_store import Neo4jStore
+from engram.storage.postgres import PostgresStore
 from engram.storage.redis_cache import SessionCache
-from engram.storage.sqlite import SqliteStore
 from engram.tenancy import DEFAULT_TENANT_ID, current_tenant_id
 from engram.uri import pair_id as pair_id_fn
 
@@ -30,19 +30,19 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class Turn:
-    role: str            # "user" | "assistant"
+    role: str  # "user" | "assistant"
     content: str
-    timestamp: str       # ISO 8601
+    timestamp: str  # ISO 8601
     turn_idx: int
 
 
 @dataclass
 class SessionState:
     session_id: str
-    status: str = "ACTIVE"                      # ACTIVE | WINDOWED | COMMITTING | COMMITTED
+    status: str = "ACTIVE"  # ACTIVE | WINDOWED | COMMITTING | COMMITTED
     turns: list[Turn] = field(default_factory=list)
-    compacted_turns_idx_upper_bound: int = 0    # turns[:N] have been compacted
-    compacted: str | None = None                # compacted block from §8.3
+    compacted_turns_idx_upper_bound: int = 0  # turns[:N] have been compacted
+    compacted: str | None = None  # compacted block from §8.3
     key_facts: list[str] = field(default_factory=list)
     key_entities: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -140,20 +140,19 @@ class SessionManager:
         return total_chars > 12000  # ~3k tokens
 
     def _persist(self, state: SessionState) -> None:
-        self.cache.set(
-            state.session_id, state.to_payload(), ttl_seconds=self.session_ttl_seconds
-        )
+        self.cache.set(state.session_id, state.to_payload(), ttl_seconds=self.session_ttl_seconds)
 
 
 # ----------------------------------------------------------------------
 # Compaction (§8.3)
 # ----------------------------------------------------------------------
 
+
 def compact_session(
     manager: SessionManager,
     state: SessionState,
     core: CoreModelProvider,
-    sqlite: SqliteStore | None = None,
+    control_plane: PostgresStore | None = None,
     *,
     tenant_id: str | None = None,
 ) -> SessionState:
@@ -163,7 +162,7 @@ def compact_session(
     oldest turns in the session cache with a compacted summary. The original
     turn pairs are then re-enqueued into the ingest pipeline (with
     source='session_compact') so long-term memory is extracted from the raw
-    turns, not the lossy compaction. Caller passes `sqlite` to enable that
+    turns, not the lossy compaction. Caller passes `control_plane` to enable that
     re-ingest; omitting it keeps the in-cache compaction only (useful for
     unit tests).
     """
@@ -191,9 +190,7 @@ def compact_session(
     compact_block = out.get("compacted") or ""
     key_facts = out.get("key_facts") or []
     key_entities = out.get("key_entities") or []
-    state.compacted = (
-        (state.compacted + "\n" + compact_block) if state.compacted else compact_block
-    )
+    state.compacted = (state.compacted + "\n" + compact_block) if state.compacted else compact_block
     state.key_facts = list(dict.fromkeys([*state.key_facts, *key_facts]))
     state.key_entities = list(dict.fromkeys([*state.key_entities, *key_entities]))
     state.compacted_turns_idx_upper_bound += len(to_compact)
@@ -202,8 +199,8 @@ def compact_session(
     # §8.3.2 step 21: re-enqueue the uncompacted turn pairs as ingest events
     # so the authoritative ingest pipeline sees the raw turns (not the lossy
     # compaction). Each pair_id is deterministic, so resubmits are idempotent.
-    if sqlite is not None:
-        _reenqueue_for_ingest(sqlite, state.session_id, to_compact, tenant_id=tenant_id)
+    if control_plane is not None:
+        _reenqueue_for_ingest(control_plane, state.session_id, to_compact, tenant_id=tenant_id)
     return state
 
 
@@ -212,7 +209,7 @@ def commit_session(
     state: SessionState,
     core: CoreModelProvider,
     *,
-    sqlite: SqliteStore | None = None,
+    control_plane: PostgresStore | None = None,
     fs: FilesystemStore | None = None,
     neo4j: Neo4jStore | InMemoryKnowledgeGraph | None = None,
     embed: EmbeddingService | None = None,
@@ -229,14 +226,12 @@ def commit_session(
     state.status = "COMMITTING"
     manager._persist(state)
 
-    if sqlite is not None:
-        _reenqueue_for_ingest(sqlite, state.session_id, state.turns, tenant_id=tid)
+    if control_plane is not None:
+        _reenqueue_for_ingest(control_plane, state.session_id, state.turns, tenant_id=tid)
 
     summary, key_facts, key_entities = _summarize_for_commit(core, state)
     if summary:
-        state.compacted = (
-            (state.compacted + "\n" + summary) if state.compacted else summary
-        )
+        state.compacted = (state.compacted + "\n" + summary) if state.compacted else summary
     state.key_facts = list(dict.fromkeys([*state.key_facts, *key_facts]))
     state.key_entities = list(dict.fromkeys([*state.key_entities, *key_entities]))
 
@@ -256,11 +251,11 @@ def commit_session(
 
 
 def _summarize_for_commit(
-    core: CoreModelProvider, state: SessionState,
+    core: CoreModelProvider,
+    state: SessionState,
 ) -> tuple[str, list[str], list[str]]:
     turn_history = [
-        {"role": t.role, "content": t.content, "turn_idx": t.turn_idx}
-        for t in state.turns
+        {"role": t.role, "content": t.content, "turn_idx": t.turn_idx} for t in state.turns
     ]
     if not turn_history:
         return state.compacted or "", list(state.key_facts), list(state.key_entities)
@@ -336,7 +331,7 @@ def _write_session_summary_node(
 
 
 def _reenqueue_for_ingest(
-    sqlite: SqliteStore,
+    control_plane: PostgresStore,
     session_id: str,
     turns: list[Turn],
     *,
@@ -355,7 +350,7 @@ def _reenqueue_for_ingest(
             i += 1  # skip unpaired turn
     for user, assistant in pairs:
         pid = pair_id_fn(session_id, user.turn_idx, assistant.turn_idx)
-        sqlite.record_event(
+        control_plane.record_event(
             pair_id=pid,
             session_id=session_id,
             source="session_compact",

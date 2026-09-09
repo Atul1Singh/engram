@@ -31,6 +31,7 @@ def _lookup_tenant(api_key: str):
     legacy single-key path so existing deployments keep working until they
     cut over to tenants."""
     from engram.deps import get_state
+
     try:
         state = get_state()
     except Exception:
@@ -47,6 +48,7 @@ def _lookup_tenant(api_key: str):
     cfg = get_config()
     if cfg.api.api_key and api_key == cfg.api.api_key:
         from engram.tenancy import Tenant, TenantQuotas
+
         return Tenant(
             tenant_id=DEFAULT_TENANT_ID,
             display_name="Default tenant (legacy key)",

@@ -33,14 +33,17 @@ class IngestWorkflow:
     async def run(self, event_id: str) -> str:
         try:
             return await workflow.execute_activity(
-                "engram.process_ingest", event_id,
-                start_to_close_timeout=timedelta(minutes=10), retry_policy=_RETRY,
+                "engram.process_ingest",
+                event_id,
+                start_to_close_timeout=timedelta(minutes=10),
+                retry_policy=_RETRY,
             )
         except ActivityError as err:
             # A terminal status belongs in the authoritative control plane,
             # never just in Temporal visibility history.
             await workflow.execute_activity(
-                "engram.mark_event_failed", args=[event_id, str(err.cause)[:500]],
+                "engram.mark_event_failed",
+                args=[event_id, str(err.cause)[:500]],
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=RetryPolicy(maximum_attempts=3),
             )
@@ -53,16 +56,21 @@ class ConsolidationWorkflow:
     async def run(self, task_id: str) -> str:
         try:
             return await workflow.execute_activity(
-                "engram.process_consolidation", task_id,
-                start_to_close_timeout=timedelta(minutes=15), retry_policy=_RETRY,
+                "engram.process_consolidation",
+                task_id,
+                start_to_close_timeout=timedelta(minutes=15),
+                retry_policy=_RETRY,
             )
         except ActivityError as err:
             await workflow.execute_activity(
-                "engram.mark_task_failed", args=[task_id, str(err.cause)[:500]],
+                "engram.mark_task_failed",
+                args=[task_id, str(err.cause)[:500]],
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=RetryPolicy(maximum_attempts=3),
             )
-            raise ApplicationError("consolidation exhausted retries", type="ConsolidationFailed") from err
+            raise ApplicationError(
+                "consolidation exhausted retries", type="ConsolidationFailed"
+            ) from err
 
 
 @workflow.defn(name="engram.reconciliation")

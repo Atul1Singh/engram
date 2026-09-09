@@ -116,9 +116,13 @@ class InMemoryKnowledgeGraph:
                     for e in self._edges
                 ):
                     self._edges.append(
-                        _Edge(type="CONTAINS", subject_uri=parent_uri,
-                              object_uri=source_uri, relation_label="CONTAINS",
-                              tenant_id=tid)
+                        _Edge(
+                            type="CONTAINS",
+                            subject_uri=parent_uri,
+                            object_uri=source_uri,
+                            relation_label="CONTAINS",
+                            tenant_id=tid,
+                        )
                     )
             return dict(merged)
 
@@ -149,8 +153,12 @@ class InMemoryKnowledgeGraph:
                     return
             self._edges.append(
                 _Edge(
-                    type=edge_type, subject_uri=subject_uri, object_uri=object_uri,
-                    relation_label=relation_label, tenant_id=tid, props=props,
+                    type=edge_type,
+                    subject_uri=subject_uri,
+                    object_uri=object_uri,
+                    relation_label=relation_label,
+                    tenant_id=tid,
+                    props=props,
                 )
             )
 
@@ -170,13 +178,15 @@ class InMemoryKnowledgeGraph:
         tid = tenant_id or current_tenant_id()
         with self._lock:
             stale = {
-                uri for (tenant, uri), node in self._nodes.items()
+                uri
+                for (tenant, uri), node in self._nodes.items()
                 if tenant == tid and node.get("project_uri") == project_uri
             }
             for uri in stale:
                 self._nodes.pop((tid, uri), None)
             self._edges = [
-                edge for edge in self._edges
+                edge
+                for edge in self._edges
                 if edge.tenant_id != tid
                 or (edge.subject_uri not in stale and edge.object_uri not in stale)
             ]
@@ -193,7 +203,8 @@ class InMemoryKnowledgeGraph:
                         edge_type="CONTAINS",
                         relation_label="contains",
                         properties={
-                            "parser": "archive-hierarchy", "confidence": 1.0,
+                            "parser": "archive-hierarchy",
+                            "confidence": 1.0,
                             "resolution": "RESOLVED",
                         },
                         tenant_id=tid,
@@ -219,7 +230,8 @@ class InMemoryKnowledgeGraph:
                     "created_at": node.get("created_at"),
                 }
                 for (tenant, uri), node in self._nodes.items()
-                if tenant == tid and node.get("node_type") == "PROJECT"
+                if tenant == tid
+                and node.get("node_type") == "PROJECT"
                 and node.get("project_uri") == uri
             ]
         return sorted(projects, key=lambda item: str(item["name"]).lower())
@@ -245,8 +257,10 @@ class InMemoryKnowledgeGraph:
                 next_frontier = {
                     edge.object_uri
                     for edge in self._edges
-                    if edge.tenant_id == tid and edge.type in hierarchy
-                    and edge.subject_uri in frontier and edge.object_uri not in selected
+                    if edge.tenant_id == tid
+                    and edge.type in hierarchy
+                    and edge.subject_uri in frontier
+                    and edge.object_uri not in selected
                 }
                 selected.update(next_frontier)
                 frontier = next_frontier
@@ -256,19 +270,21 @@ class InMemoryKnowledgeGraph:
             nodes = []
             for uri in sorted(selected):
                 node = self._nodes[(tid, uri)]
-                nodes.append({
-                    "id": uri,
-                    "source_uri": uri,
-                    "label": node.get("display_name") or node.get("relative_path") or uri,
-                    "node_type": node.get("node_type"),
-                    "status": node.get("status"),
-                    "l0_abstract": node.get("l0_abstract"),
-                    "relative_path": node.get("relative_path"),
-                    "language": node.get("language"),
-                    "signature": node.get("signature"),
-                    "line_start": node.get("line_start"),
-                    "line_end": node.get("line_end"),
-                })
+                nodes.append(
+                    {
+                        "id": uri,
+                        "source_uri": uri,
+                        "label": node.get("display_name") or node.get("relative_path") or uri,
+                        "node_type": node.get("node_type"),
+                        "status": node.get("status"),
+                        "l0_abstract": node.get("l0_abstract"),
+                        "relative_path": node.get("relative_path"),
+                        "language": node.get("language"),
+                        "signature": node.get("signature"),
+                        "line_start": node.get("line_start"),
+                        "line_end": node.get("line_end"),
+                    }
+                )
             edges = [
                 {
                     "source": edge.subject_uri,
@@ -278,13 +294,18 @@ class InMemoryKnowledgeGraph:
                     "status": edge.props.get("status"),
                 }
                 for edge in self._edges
-                if edge.tenant_id == tid and edge.type in hierarchy
-                and edge.subject_uri in selected and edge.object_uri in selected
+                if edge.tenant_id == tid
+                and edge.type in hierarchy
+                and edge.subject_uri in selected
+                and edge.object_uri in selected
             ]
             return {"nodes": nodes, "edges": edges}
 
     def code_node_details(
-        self, *, source_uri: str, tenant_id: str | None = None,
+        self,
+        *,
+        source_uri: str,
+        tenant_id: str | None = None,
     ) -> dict[str, Any] | None:
         tid = tenant_id or current_tenant_id()
         with self._lock:
@@ -308,10 +329,16 @@ class InMemoryKnowledgeGraph:
                     "resolution": edge.props.get("resolution"),
                 }
 
-            outgoing = [relation(edge, edge.object_uri) for edge in self._edges
-                        if edge.tenant_id == tid and edge.subject_uri == source_uri]
-            incoming = [relation(edge, edge.subject_uri) for edge in self._edges
-                        if edge.tenant_id == tid and edge.object_uri == source_uri]
+            outgoing = [
+                relation(edge, edge.object_uri)
+                for edge in self._edges
+                if edge.tenant_id == tid and edge.subject_uri == source_uri
+            ]
+            incoming = [
+                relation(edge, edge.subject_uri)
+                for edge in self._edges
+                if edge.tenant_id == tid and edge.object_uri == source_uri
+            ]
             return {"node": clean_node, "outgoing": outgoing, "incoming": incoming}
 
     # ------------------------------------------------------------------
@@ -390,16 +417,17 @@ class InMemoryKnowledgeGraph:
             if "CONTAINS" in cypher_upper and uri and "SHORTESTPATH" not in cypher_upper:
                 out: list[dict[str, Any]] = []
                 for e in self._edges:
-                    if (e.type == "CONTAINS" and e.subject_uri == uri
-                            and e.tenant_id == tid):
+                    if e.type == "CONTAINS" and e.subject_uri == uri and e.tenant_id == tid:
                         child = self._nodes.get((tid, e.object_uri))
                         if child and child.get("status") == "ACTIVE":
-                            out.append({
-                                "source_uri": e.object_uri,
-                                "l0_abstract": child.get("l0_abstract"),
-                                "node_type": child.get("node_type"),
-                                "retrieval_weight": child.get("retrieval_weight", 1.0),
-                            })
+                            out.append(
+                                {
+                                    "source_uri": e.object_uri,
+                                    "l0_abstract": child.get("l0_abstract"),
+                                    "node_type": child.get("node_type"),
+                                    "retrieval_weight": child.get("retrieval_weight", 1.0),
+                                }
+                            )
                 return out[:limit]
 
             # t_neighbours_by_relation
@@ -407,34 +435,41 @@ class InMemoryKnowledgeGraph:
                 relation = params.get("relation")
                 out = []
                 for e in self._edges:
-                    if (e.type == "RELATES_TO" and e.subject_uri == uri
-                            and e.tenant_id == tid and e.props.get("status") == "ACTIVE"):
+                    if (
+                        e.type == "RELATES_TO"
+                        and e.subject_uri == uri
+                        and e.tenant_id == tid
+                        and e.props.get("status") == "ACTIVE"
+                    ):
                         if relation and e.relation_label != relation:
                             continue
                         node = self._nodes.get((tid, e.object_uri))
                         if node and node.get("status") == "ACTIVE":
-                            out.append({
-                                "source_uri": e.object_uri,
-                                "l0_abstract": node.get("l0_abstract"),
-                                "node_type": node.get("node_type"),
-                                "distance": 1,
-                            })
+                            out.append(
+                                {
+                                    "source_uri": e.object_uri,
+                                    "l0_abstract": node.get("l0_abstract"),
+                                    "node_type": node.get("node_type"),
+                                    "distance": 1,
+                                }
+                            )
                 return out[:limit]
 
             # t_cross_references
             if "REFERENCES" in cypher_upper and uri:
                 out = []
                 for e in self._edges:
-                    if (e.type == "REFERENCES" and e.subject_uri == uri
-                            and e.tenant_id == tid):
+                    if e.type == "REFERENCES" and e.subject_uri == uri and e.tenant_id == tid:
                         node = self._nodes.get((tid, e.object_uri))
                         if node and node.get("status") == "ACTIVE":
-                            out.append({
-                                "source_uri": e.object_uri,
-                                "node_type": node.get("node_type"),
-                                "relation": e.props.get("relation_label") or e.relation_label,
-                                "l0_abstract": node.get("l0_abstract"),
-                            })
+                            out.append(
+                                {
+                                    "source_uri": e.object_uri,
+                                    "node_type": node.get("node_type"),
+                                    "relation": e.props.get("relation_label") or e.relation_label,
+                                    "l0_abstract": node.get("l0_abstract"),
+                                }
+                            )
                 return out[:limit]
 
             # t_find_by_uri_prefix
@@ -445,24 +480,28 @@ class InMemoryKnowledgeGraph:
                     if t != tid or node.get("status") != "ACTIVE":
                         continue
                     if node_uri.startswith(prefix):
-                        out.append({
-                            "source_uri": node_uri,
-                            "node_type": node.get("node_type"),
-                            "l0_abstract": node.get("l0_abstract"),
-                            "retrieval_weight": node.get("retrieval_weight", 1.0),
-                        })
+                        out.append(
+                            {
+                                "source_uri": node_uri,
+                                "node_type": node.get("node_type"),
+                                "l0_abstract": node.get("l0_abstract"),
+                                "retrieval_weight": node.get("retrieval_weight", 1.0),
+                            }
+                        )
                 return sorted(out, key=lambda r: r["source_uri"])[:limit]
 
             # t_history_chain
             if "SUPERSEDES" in cypher_upper and uri:
                 # Follow SUPERSEDES edges from the node
-                out = [{
-                    "source_uri": uri,
-                    "status": (self._nodes.get((tid, uri)) or {}).get("status"),
-                    "l0_abstract": (self._nodes.get((tid, uri)) or {}).get("l0_abstract"),
-                    "created_at": (self._nodes.get((tid, uri)) or {}).get("created_at"),
-                    "distance": 0,
-                }]
+                out = [
+                    {
+                        "source_uri": uri,
+                        "status": (self._nodes.get((tid, uri)) or {}).get("status"),
+                        "l0_abstract": (self._nodes.get((tid, uri)) or {}).get("l0_abstract"),
+                        "created_at": (self._nodes.get((tid, uri)) or {}).get("created_at"),
+                        "distance": 0,
+                    }
+                ]
                 return out[:limit]
 
             # Fallback: mutation-style templates used elsewhere (touch/supersede/merge)
@@ -552,13 +591,15 @@ class InMemoryKnowledgeGraph:
                 if key in seen_edges:
                     continue
                 seen_edges.add(key)
-                edges.append({
-                    "source": e.subject_uri,
-                    "target": e.object_uri,
-                    "type": e.type,
-                    "label": e.props.get("relation_label") or e.relation_label or e.type,
-                    "status": e.props.get("status"),
-                })
+                edges.append(
+                    {
+                        "source": e.subject_uri,
+                        "target": e.object_uri,
+                        "type": e.type,
+                        "label": e.props.get("relation_label") or e.relation_label or e.type,
+                        "status": e.props.get("status"),
+                    }
+                )
             return {"nodes": nodes, "edges": edges}
 
     # ------------------------------------------------------------------

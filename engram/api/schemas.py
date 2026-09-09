@@ -12,8 +12,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 # --- Per-field caps (characters, not tokens) -----------------------------
-MAX_CONTENT_LENGTH = 32_000          # per turn
-MAX_QUERY_LENGTH = 8_000             # single user query
+MAX_CONTENT_LENGTH = 32_000  # per turn
+MAX_QUERY_LENGTH = 8_000  # single user query
 MAX_SESSION_CONTEXT_LENGTH = 64_000
 MAX_SESSION_SUMMARY_LENGTH = 16_000
 MAX_ID_LENGTH = 128

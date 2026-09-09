@@ -47,16 +47,32 @@ class GatingConfig(BaseModel):
 
 
 _OPENAI_COMPAT_PROVIDERS = (
-    "openai", "openai_compat", "ollama", "ollama_cloud", "groq", "gemini",
-    "openrouter", "together", "deepseek",
+    "openai",
+    "openai_compat",
+    "ollama",
+    "ollama_cloud",
+    "groq",
+    "gemini",
+    "openrouter",
+    "together",
+    "deepseek",
 )
 
 
 class CoreModelConfig(BaseModel):
     # local | Ollama | any OpenAI-compatible provider (§engram.models.providers)
     provider: Literal[
-        "local", "openai", "openai_compat", "openai_responses", "ollama", "ollama_cloud",
-        "groq", "gemini", "openrouter", "together", "deepseek",
+        "local",
+        "openai",
+        "openai_compat",
+        "openai_responses",
+        "ollama",
+        "ollama_cloud",
+        "groq",
+        "gemini",
+        "openrouter",
+        "together",
+        "deepseek",
     ] = "ollama_cloud"
     model_path: str = "kimi-k2.7-code:cloud"
     api_base: str | None = None
@@ -68,8 +84,16 @@ class CoreModelConfig(BaseModel):
 
 class FrontierLlmConfig(BaseModel):
     provider: Literal[
-        "openai", "openai_compat", "openai_responses", "ollama", "ollama_cloud",
-        "groq", "gemini", "openrouter", "together", "deepseek",
+        "openai",
+        "openai_compat",
+        "openai_responses",
+        "ollama",
+        "ollama_cloud",
+        "groq",
+        "gemini",
+        "openrouter",
+        "together",
+        "deepseek",
     ] = "ollama_cloud"
     model_path: str = "kimi-k2.7-code:cloud"
     api_base: str | None = None
@@ -100,15 +124,9 @@ class KnowledgeGraphConfig(BaseModel):
 
 
 class EventLedgerConfig(BaseModel):
-    """The durable control plane.
+    """PostgreSQL-backed durable control plane."""
 
-    SQLite remains useful for tests and one-process development.  Production
-    deployments must use Postgres; Temporal does not make a shared SQLite
-    volume safe for multi-container writers.
-    """
-
-    backend: Literal["sqlite", "postgres"] = "sqlite"
-    path: str = "./data/event_ledger.db"
+    backend: Literal["postgres"] = "postgres"
     dsn: str | None = None
     reconciliation_interval_seconds: int = 60
     # Recovery checks must be frequent, but the Neo4j-wide stale-directory
@@ -117,8 +135,8 @@ class EventLedgerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _postgres_dsn_required(self):
-        if self.backend == "postgres" and not self.dsn:
-            raise ValueError("event_ledger.dsn is required when backend is postgres")
+        if not self.dsn:
+            raise ValueError("event_ledger.dsn is required")
         return self
 
 
@@ -142,7 +160,6 @@ class TemporalConfig(BaseModel):
 
 
 class ConsolidationConfig(BaseModel):
-    db_path: str = "./data/consolidation.db"
     poll_interval_seconds: int = 10
     max_concurrent_tasks: int = 4
     overview_max_tokens: int = 2048
@@ -202,15 +219,6 @@ class EngramConfig(BaseModel):
         if not v.api_key:
             raise ValueError("api.api_key is required (set ENGRAM_API_KEY)")
         return v
-
-    @model_validator(mode="after")
-    def _temporal_requires_postgres(self):
-        if self.temporal.enabled and self.event_ledger.backend != "postgres":
-            raise ValueError(
-                "temporal.enabled requires event_ledger.backend=postgres; "
-                "Temporal workers cannot coordinate through SQLite"
-            )
-        return self
 
 
 _PLACEHOLDER_TOKENS = (

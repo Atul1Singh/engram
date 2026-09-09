@@ -23,9 +23,10 @@ from engram import frontmatter
 from engram import uri as uri_mod
 from engram.config import EngramConfig
 from engram.models.embeddings import EmbeddingService
-from engram.storage import ControlPlaneStoreType, build_control_plane_store
+from engram.storage import build_control_plane_store
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.neo4j_store import Neo4jStore
+from engram.storage.postgres import PostgresStore
 from engram.tenancy import DEFAULT_TENANT_ID
 
 log = logging.getLogger(__name__)
@@ -84,8 +85,7 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
         "SELECT e.event_id, COALESCE(e.tenant_id, x.tenant_id, ?) AS tenant_id, "
         "x.triplets, x.l0_abstract "
         "FROM events e JOIN extractions x ON x.event_id = e.event_id "
-        "WHERE e.status IN ('INDEXED', 'COMPLETE')"
-        ,
+        "WHERE e.status IN ('INDEXED', 'COMPLETE')",
         (DEFAULT_TENANT_ID,),
     ).fetchall()
     for row in rows:
@@ -105,8 +105,9 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
                 "FROM linked_entities WHERE event_id = ?",
                 (row["event_id"],),
             ).fetchall()
-        links = {int(r["triplet_idx"]): (r["subject_node_id"], r["object_node_id"])
-                 for r in link_rows}
+        links = {
+            int(r["triplet_idx"]): (r["subject_node_id"], r["object_node_id"]) for r in link_rows
+        }
         for idx, trip in enumerate(triplets):
             rel = trip.get("relation")
             conf = float(trip.get("confidence", 0.0))
@@ -140,7 +141,7 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
 
 def _tenant_roots(
     fs: FilesystemStore,
-    control_plane: ControlPlaneStoreType,
+    control_plane: PostgresStore,
 ) -> list[tuple[str, Path]]:
     """Return (tenant_id, root_path) pairs to rebuild.
 
@@ -168,7 +169,7 @@ def _tenant_roots(
     return [(DEFAULT_TENANT_ID, data_dir)]
 
 
-def _known_tenant_ids(control_plane: ControlPlaneStoreType) -> set[str]:
+def _known_tenant_ids(control_plane: PostgresStore) -> set[str]:
     """Read tenant IDs portably from either supported control-plane backend."""
     conn = control_plane.get_conn()
     tenant_ids = {DEFAULT_TENANT_ID}

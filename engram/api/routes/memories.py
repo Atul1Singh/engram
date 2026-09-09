@@ -124,12 +124,18 @@ def unmerge_memory(source_uri: str, request: Request) -> dict[str, Any]:
     if not state.fs.exists(source_uri):
         raise HTTPException(status_code=404, detail="memory not found")
     tid = current_tenant_id()
-    task_id = state.sqlite.enqueue_task(
-        node_id=source_uri, task_type="UNMERGE", priority=4, tenant_id=tid,
+    task_id = state.control_plane.enqueue_task(
+        node_id=source_uri,
+        task_type="UNMERGE",
+        priority=4,
+        tenant_id=tid,
     )
     state.audit.record(
-        tenant_id=tid, actor=_bearer_actor(request), action="memory.unmerge.request",
-        target=source_uri, details={"task_id": task_id},
+        tenant_id=tid,
+        actor=_bearer_actor(request),
+        action="memory.unmerge.request",
+        target=source_uri,
+        details={"task_id": task_id},
         request_id=get_request_id(),
         remote_addr=(request.client.host if request.client else None),
     )
@@ -156,15 +162,16 @@ def retire_memory(source_uri: str, request: Request) -> dict[str, str]:
     state.fs.write_atomic(source_uri, mf.serialize())
     try:
         state.neo4j.run_template(
-            "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $uri}) "
-            "SET n.status = 'HISTORICAL'",
+            "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $uri}) SET n.status = 'HISTORICAL'",
             {"uri": source_uri},
         )
     except Exception:
         log.exception("failed to retire node in Neo4j: %s", source_uri)
     tid = current_tenant_id()
     state.audit.record(
-        tenant_id=tid, actor=_bearer_actor(request), action="memory.retire",
+        tenant_id=tid,
+        actor=_bearer_actor(request),
+        action="memory.retire",
         target=source_uri,
         request_id=get_request_id(),
         remote_addr=(request.client.host if request.client else None),
@@ -174,6 +181,7 @@ def retire_memory(source_uri: str, request: Request) -> dict[str, str]:
 
 def _bearer_actor(request) -> str:
     import hashlib
+
     authz = (request.headers.get("authorization") or "").split(" ", 1)[-1]
     if not authz:
         return "anonymous"
@@ -207,6 +215,7 @@ def history(source_uri: str) -> dict[str, Any]:
 # Helpers
 # ----------------------------------------------------------------------
 
+
 def _walk_fs(state, prefix: str, limit: int, cursor: str | None) -> list[dict[str, Any]]:
     """Filesystem fallback when Neo4j is unavailable (e.g. early boot)."""
     from engram import uri as uri_mod
@@ -227,12 +236,14 @@ def _walk_fs(state, prefix: str, limit: int, cursor: str | None) -> list[dict[st
             mf = frontmatter.parse(path.read_text(encoding="utf-8"))
         except Exception:
             continue
-        items.append({
-            "source_uri": u,
-            "node_type": mf.frontmatter.get("node_type"),
-            "l0_abstract": mf.body.splitlines()[0][:200] if mf.body.strip() else None,
-            "status": mf.frontmatter.get("status"),
-        })
+        items.append(
+            {
+                "source_uri": u,
+                "node_type": mf.frontmatter.get("node_type"),
+                "l0_abstract": mf.body.splitlines()[0][:200] if mf.body.strip() else None,
+                "status": mf.frontmatter.get("status"),
+            }
+        )
         if len(items) >= limit:
             break
     return items

@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from contextlib import suppress
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -152,6 +153,7 @@ async def admin_static(path: str) -> FileResponse:
 # Admin API - lightweight wrappers around engram APIs for the dashboard UI
 # ---------------------------------------------------------------------------
 
+
 def _get_state_safe():
     try:
         return get_state()
@@ -184,6 +186,13 @@ def _configured_admin_key() -> str | None:
         return os.environ.get("ENGRAM_ADMIN_KEY")
 
 
+def _serialize_timestamp(value: object) -> str:
+    """Return a stable JSON-safe representation for database timestamps."""
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return str(value or "")
+
+
 def _event_pair(event: dict) -> dict | None:
     """Read a user/assistant pair from a durable ingest event."""
     payload = event.get("payload") or {}
@@ -200,7 +209,7 @@ def _event_pair(event: dict) -> dict | None:
         "key": str(event.get("pair_id") or event.get("event_id")),
         "user": user,
         "assistant": assistant,
-        "created_at": str(event.get("created_at") or ""),
+        "created_at": _serialize_timestamp(event.get("created_at")),
     }
 
 
@@ -220,12 +229,14 @@ def _cache_pairs(session_id: str, data: dict) -> list[dict]:
             if isinstance(user_idx, int) and isinstance(assistant_idx, int)
             else f"cache:{index}"
         )
-        pairs.append({
-            "key": key,
-            "user": user,
-            "assistant": assistant,
-            "created_at": str(user.get("timestamp") or data.get("created_at") or ""),
-        })
+        pairs.append(
+            {
+                "key": key,
+                "user": user,
+                "assistant": assistant,
+                "created_at": _serialize_timestamp(user.get("timestamp") or data.get("created_at")),
+            }
+        )
         index += 2
     return pairs
 
@@ -233,7 +244,7 @@ def _cache_pairs(session_id: str, data: dict) -> list[dict]:
 def _history_payload(state, *, session_id: str, tenant_id: str) -> dict | None:
     """Merge cached and durable session turns for the Admin read-only view."""
     cached = state.session_cache.get(session_id, tenant_id=tenant_id)
-    ledger_events = state.sqlite.list_session_events(session_id, tenant_id=tenant_id)
+    ledger_events = state.control_plane.list_session_events(session_id, tenant_id=tenant_id)
     if cached is None and not ledger_events:
         return None
 
@@ -261,20 +272,24 @@ def _history_payload(state, *, session_id: str, tenant_id: str) -> dict | None:
     for pair in ordered_pairs:
         for role in ("user", "assistant"):
             turn = pair[role]
-            turns.append({
-                "role": role,
-                "content": turn["content"],
-                "timestamp": turn.get("timestamp") or pair["created_at"],
-                "turn_idx": turn.get("turn_idx"),
-            })
+            turns.append(
+                {
+                    "role": role,
+                    "content": turn["content"],
+                    "timestamp": _serialize_timestamp(turn.get("timestamp") or pair["created_at"]),
+                    "turn_idx": turn.get("turn_idx"),
+                }
+            )
 
     first_ledger = ledger_events[0]["created_at"] if ledger_events else None
     return {
         "session_id": session_id,
         "status": (cached or {}).get("status", "ARCHIVED"),
-        "created_at": (cached or {}).get("created_at") or first_ledger,
-        "last_active": (
-            turns[-1]["timestamp"] if turns else (ledger_events[-1]["created_at"] if ledger_events else None)
+        "created_at": _serialize_timestamp((cached or {}).get("created_at") or first_ledger),
+        "last_active": _serialize_timestamp(
+            turns[-1]["timestamp"]
+            if turns
+            else (ledger_events[-1]["created_at"] if ledger_events else None)
         ),
         "turn_count": len(turns),
         "turns": turns,
@@ -300,7 +315,7 @@ async def admin_stats(request: Request):
         pass
     queue_depth = 0
     with suppress(Exception):
-        queue_depth = state.sqlite.queue_depth(tenant_id=tenant.tenant_id)
+        queue_depth = state.control_plane.queue_depth(tenant_id=tenant.tenant_id)
     return JSONResponse({**kg_counts, "queue_depth": queue_depth})
 
 
@@ -312,16 +327,18 @@ async def admin_pipeline(request: Request):
     processing_events = 0
     outbox_pending = 0
     try:
-        pending_events = state.sqlite.count_events_by_status("RECEIVED")
-        processing_events = state.sqlite.count_events_by_status("PROCESSING")
-        outbox_pending = state.sqlite.count_outbox_pending()
+        pending_events = state.control_plane.count_events_by_status("RECEIVED")
+        processing_events = state.control_plane.count_events_by_status("PROCESSING")
+        outbox_pending = state.control_plane.count_outbox_pending()
     except Exception:
         pass
-    return JSONResponse({
-        "pending_events": pending_events,
-        "processing_events": processing_events,
-        "outbox_pending": outbox_pending,
-    })
+    return JSONResponse(
+        {
+            "pending_events": pending_events,
+            "processing_events": processing_events,
+            "outbox_pending": outbox_pending,
+        }
+    )
 
 
 @admin_router.get("/admin/api/sessions")
@@ -340,10 +357,12 @@ async def admin_sessions(request: Request):
                 "id": sid,
                 "status": data.get("status", "ACTIVE"),
                 "turns": len(data.get("turns", [])),
-                "last_active": last_turn.get("timestamp") or data.get("created_at", ""),
+                "last_active": _serialize_timestamp(
+                    last_turn.get("timestamp") or data.get("created_at")
+                ),
                 "history_available": True,
             }
-        for row in state.sqlite.list_session_rollups(tenant_id=tenant.tenant_id):
+        for row in state.control_plane.list_session_rollups(tenant_id=tenant.tenant_id):
             sid = row["session_id"]
             if sid in sessions_by_id:
                 continue
@@ -351,7 +370,7 @@ async def admin_sessions(request: Request):
                 "id": sid,
                 "status": "ARCHIVED",
                 "turns": int(row["pair_count"]) * 2,
-                "last_active": row["last_active"],
+                "last_active": _serialize_timestamp(row["last_active"]),
                 "history_available": True,
             }
         sessions = list(sessions_by_id.values())
@@ -366,7 +385,9 @@ async def admin_session_history(request: Request, session_id: str):
     verify_ui_auth(request)
     state, tenant = _bind_default_tenant()
     payload = _history_payload(
-        state, session_id=session_id, tenant_id=tenant.tenant_id,
+        state,
+        session_id=session_id,
+        tenant_id=tenant.tenant_id,
     )
     if payload is None:
         raise HTTPException(status_code=404, detail="session history not found")
@@ -400,13 +421,12 @@ async def admin_memories(
 async def admin_ingest(request: Request, req: schemas.IngestRequest):
     verify_ui_auth(request)
     state, tenant = _bind_default_tenant()
-    depth = state.sqlite.queue_depth(tenant_id=tenant.tenant_id)
+    depth = state.control_plane.queue_depth(tenant_id=tenant.tenant_id)
     if depth > state.cfg.consolidation.max_backlog:
         raise HTTPException(
             status_code=503,
             detail=(
-                "consolidation queue saturated "
-                f"({depth} > {state.cfg.consolidation.max_backlog})"
+                f"consolidation queue saturated ({depth} > {state.cfg.consolidation.max_backlog})"
             ),
             headers={"Retry-After": "30"},
         )
@@ -414,7 +434,7 @@ async def admin_ingest(request: Request, req: schemas.IngestRequest):
     user_idx = pair.user.turn_idx or 0
     asst_idx = pair.assistant.turn_idx or (user_idx + 1)
     pid = pair_id_fn(req.session_id or "stateless", user_idx, asst_idx)
-    event_id, _ = state.sqlite.record_event(
+    event_id, _ = state.control_plane.record_event(
         pair_id=pid,
         session_id=req.session_id,
         source=req.source,
@@ -433,9 +453,7 @@ async def admin_create_bulk_job(
     dry_run: Annotated[bool, Form()] = False,
     session_id: Annotated[str | None, Form()] = None,
     project_name: Annotated[str | None, Form()] = None,
-    file_format: Annotated[
-        Literal["jsonl", "csv", "zip"] | None, Form()
-    ] = None,
+    file_format: Annotated[Literal["jsonl", "csv", "zip"] | None, Form()] = None,
 ):
     verify_ui_auth(request)
     _bind_default_tenant()
@@ -487,9 +505,20 @@ async def admin_kg_graph(
     depth: int = Query(default=1, ge=0, le=4),
     limit: int = Query(default=100, ge=1, le=500),
     type: Literal[
-        "ENTITY", "EVENT", "FACT", "DOCUMENT", "DIRECTORY", "SESSION_SUMMARY",
-        "PROJECT", "FILE", "CLASS", "FUNCTION", "METHOD", "EXTERNAL_MODULE",
-    ] | None = Query(default=None),
+        "ENTITY",
+        "EVENT",
+        "FACT",
+        "DOCUMENT",
+        "DIRECTORY",
+        "SESSION_SUMMARY",
+        "PROJECT",
+        "FILE",
+        "CLASS",
+        "FUNCTION",
+        "METHOD",
+        "EXTERNAL_MODULE",
+    ]
+    | None = Query(default=None),
 ):
     verify_ui_auth(request)
     _bind_default_tenant()
@@ -523,7 +552,8 @@ async def admin_code_map(
 
 @admin_router.get("/admin/api/kg/node-details")
 async def admin_code_node_details(
-    request: Request, source_uri: str = Query(..., min_length=1),
+    request: Request,
+    source_uri: str = Query(..., min_length=1),
 ):
     verify_ui_auth(request)
     _bind_default_tenant()
@@ -565,6 +595,7 @@ def verify_ui_auth(request: Request):
     token = request.cookies.get("engram_session_token")
     if token:
         from engram.admin.auth import verify_session_token
+
         if verify_session_token(token):
             return
     auth = request.headers.get("Authorization", "")
