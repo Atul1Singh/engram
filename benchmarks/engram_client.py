@@ -42,7 +42,7 @@ class EngramError(RuntimeError):
     """Raised when Engram returns an unexpected HTTP status."""
 
 
-class DrainTimeout(RuntimeError):
+class DrainTimeoutError(RuntimeError):
     """Raised when ingest does not finish within the allotted time."""
 
 
@@ -216,7 +216,7 @@ class EngramClient:
             now = time.monotonic()
             elapsed = now - start
             if elapsed > cfg.max_wait_s:
-                raise DrainTimeout(
+                raise DrainTimeoutError(
                     f"tenant {self.tenant_id}: ingest did not drain within "
                     f"{cfg.max_wait_s:.0f}s (seen_activity={seen_activity})"
                 )

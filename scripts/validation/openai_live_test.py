@@ -1,19 +1,14 @@
 """End-to-end live validation against a remote model + real Neo4j + real Redis.
 
-Defaults to Ollama Cloud, matching the runtime config.
+Uses Muse Spark through OpenCode Go, matching the runtime config.
 
 Prerequisites:
   1. Docker running; `docker compose up -d` has brought up Neo4j + Redis.
-  2. `.env` contains a real `OLLAMA_API_KEY`.
+  2. `.env` contains a real `OPENCODE_GO_API_KEY`.
   3. `./data/` is writable (or set `ENGRAM_DATA_DIR` to another location).
 
 Usage:
     python scripts/validation/openai_live_test.py
-    python scripts/validation/openai_live_test.py --model kimi-k2.7-code:cloud
-    python scripts/validation/openai_live_test.py --provider openai \
-        --model gpt-4o-mini --api-key-env OPENAI_API_KEY
-    python scripts/validation/openai_live_test.py --provider groq \
-        --model llama-3.3-70b-versatile
 
 The script is self-contained: it wipes any prior `tenant_id=_default`
 KG state, ingests five turn pairs via the real Core Model, prints the
@@ -43,7 +38,10 @@ sys.path.insert(0, str(_REPO_ROOT))
 def _load_env(repo_root: Path) -> None:
     env_path = repo_root / ".env"
     if not env_path.exists():
-        raise SystemExit("Missing .env. Copy `.env.example` to `.env` and fill in OLLAMA_API_KEY.")
+        raise SystemExit(
+            "Missing .env. Copy `.env.example` to `.env` and fill in "
+            "OPENCODE_GO_API_KEY."
+        )
     for line in env_path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -62,7 +60,7 @@ def _require_real_key(name: str) -> None:
 
 CORPUS = [
     (
-        "I just started a staff software engineer role on the Ollama Cloud team.",
+        "I just started a staff software engineer role on the platform engineering team.",
         "That's exciting — when did you start?",
     ),
     ("My first day was November 3rd, 2025.", "Welcome aboard."),
@@ -86,17 +84,6 @@ QUERIES = [
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--provider",
-        default="ollama_cloud",
-        help="core_model.provider (ollama_cloud | ollama | openai | groq | gemini)",
-    )
-    parser.add_argument(
-        "--model", default="kimi-k2.7-code:cloud", help="model identifier for both core + frontier"
-    )
-    parser.add_argument(
-        "--api-key-env", default=None, help="environment variable containing the provider API key"
-    )
     parser.add_argument("--max-depth", default="L2", help="max cascade depth (L1, L2, L3, L4)")
     parser.add_argument(
         "--data-dir",
@@ -109,10 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     _load_env(_REPO_ROOT)
-    api_key_env = args.api_key_env or (
-        "OLLAMA_API_KEY" if args.provider == "ollama_cloud" else "OPENAI_API_KEY"
-    )
-    _require_real_key(api_key_env)
+    _require_real_key("OPENCODE_GO_API_KEY")
     _require_real_key("NEO4J_ADMIN_PASSWORD")
     if not os.environ.get("ENGRAM_DATABASE_URL"):
         raise SystemExit("ENGRAM_DATABASE_URL is required")
@@ -140,18 +124,22 @@ def main(argv: list[str] | None = None) -> int:
         {
             "api": {"api_key": os.environ["ENGRAM_API_KEY"]},
             "core_model": {
-                "provider": args.provider,
-                "model_path": args.model,
-                "api_key": os.environ[api_key_env],
-                "temperature": 0.1,
+                "provider": "openai_responses",
+                "model_path": "muse-spark-1.3-contributor",
+                "api_base": "https://opencode.ai/zen/go/v1",
+                "api_key": os.environ["OPENCODE_GO_API_KEY"],
+                "temperature": 1.0,
                 "max_tokens": 1024,
+                "timeout_seconds": 60,
             },
             "frontier_llm": {
-                "provider": args.provider,
-                "model_path": args.model,
-                "api_key": os.environ[api_key_env],
-                "temperature": 0.3,
+                "provider": "openai_responses",
+                "model_path": "muse-spark-1.3-contributor",
+                "api_base": "https://opencode.ai/zen/go/v1",
+                "api_key": os.environ["OPENCODE_GO_API_KEY"],
+                "temperature": 1.0,
                 "max_tokens": 1024,
+                "reasoning_effort": "low",
             },
             "filesystem": {"data_dir": str(data_dir / "mem")},
             "event_ledger": {"dsn": os.environ["ENGRAM_DATABASE_URL"]},

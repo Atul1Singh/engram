@@ -8,6 +8,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 from engram.storage.control_plane import ControlPlaneQueries
@@ -97,12 +98,17 @@ CREATE TABLE IF NOT EXISTS workflow_dispatches (
     generation INTEGER NOT NULL DEFAULT 1, tenant_id TEXT NOT NULL DEFAULT '_default',
     task_queue TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', workflow_id TEXT NOT NULL,
     workflow_run_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb, aggregate_revision BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    dispatched_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    dispatched_at TIMESTAMPTZ, available_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    claim_token TEXT, lease_owner TEXT, claimed_until TIMESTAMPTZ,
+    failure_count INTEGER NOT NULL DEFAULT 0, failed_at TIMESTAMPTZ,
+    failure_class TEXT, completed_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(workflow_type, aggregate_id, generation)
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_dispatches_pending
-    ON workflow_dispatches(status, created_at) WHERE status = 'PENDING';
+    ON workflow_dispatches(status, available_at, created_at) WHERE status = 'PENDING';
 """
 
 
@@ -151,12 +157,16 @@ class PostgresStore(ControlPlaneQueries):
         *,
         initialize_schema: bool = True,
         ingest_task_queue: str = "engram-ingest",
+        code_ingest_task_queue: str = "engram-code-ingest",
+        projection_task_queue: str = "engram-projection",
         consolidation_task_queue: str = "engram-consolidation",
     ) -> None:
         if ConnectionPool is None:
             raise RuntimeError("Postgres control plane requires psycopg[binary,pool]")
         self.dsn = dsn
         self.ingest_task_queue = ingest_task_queue
+        self.code_ingest_task_queue = code_ingest_task_queue
+        self.projection_task_queue = projection_task_queue
         self.consolidation_task_queue = consolidation_task_queue
         self._tls = threading.local()
         self._pool = ConnectionPool(
@@ -285,21 +295,149 @@ class PostgresStore(ControlPlaneQueries):
         *,
         generation: int = 1,
         task_queue: str | None = None,
+        available_at: datetime | None = None,
+        payload: dict[str, Any] | None = None,
+        aggregate_revision: int | None = None,
     ) -> str:
         dispatch_id = f"dsp-{uuid.uuid4().hex[:16]}"
-        prefix = "ingest" if workflow_type == "INGEST" else "consolidation"
-        default_queue = (
-            self.ingest_task_queue if workflow_type == "INGEST" else self.consolidation_task_queue
-        )
+        prefixes = {
+            "INGEST": "ingest",
+            "CODE_INGEST": "code-ingest",
+            "PROJECTION": "projection",
+            "CONSOLIDATION": "consolidation",
+        }
+        queues = {
+            "INGEST": getattr(self, "ingest_task_queue", "engram-ingest"),
+            "CODE_INGEST": getattr(self, "code_ingest_task_queue", "engram-code-ingest"),
+            "PROJECTION": getattr(self, "projection_task_queue", "engram-projection"),
+            "CONSOLIDATION": getattr(self, "consolidation_task_queue", "engram-consolidation"),
+        }
+        prefix = prefixes.get(workflow_type)
+        if prefix is None:
+            raise ValueError(f"unsupported workflow type: {workflow_type}")
+        default_queue = queues[workflow_type]
         queue = task_queue or default_queue
-        workflow_id = f"{prefix}:{aggregate_id}:{generation}"
+        workflow_id = (
+            f"projection:{aggregate_id}"
+            if workflow_type == "PROJECTION"
+            else f"{prefix}:{aggregate_id}:{generation}"
+        )
         row = conn.execute(
             "INSERT INTO workflow_dispatches (dispatch_id, workflow_type, aggregate_id, generation, "
-            "tenant_id, task_queue, workflow_id) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "tenant_id, task_queue, workflow_id, payload, aggregate_revision, available_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (workflow_type, aggregate_id, generation) DO NOTHING RETURNING dispatch_id",
-            (dispatch_id, workflow_type, aggregate_id, generation, tenant_id, queue, workflow_id),
+            (
+                dispatch_id,
+                workflow_type,
+                aggregate_id,
+                generation,
+                tenant_id,
+                queue,
+                workflow_id,
+                json.dumps(payload or {}),
+                aggregate_revision,
+                available_at or datetime.now(timezone.utc),
+            ),
         ).fetchone()
         return str(row["dispatch_id"]) if row else ""
+
+    def enqueue_projection_dispatch(
+        self,
+        *,
+        canonical_mutation_id: str | None = None,
+        tenant_id: str,
+        available_at: datetime | None = None,
+        task_queue: str | None = None,
+        payload: dict[str, Any] | None = None,
+        aggregate_revision: int | None = None,
+    ) -> str | None:
+        """Enqueue one deterministic Temporal projection workflow.
+
+        ``workflow_dispatches`` is the sole transactional outbox.  The aggregate
+        ID should be the canonical mutation ID; the stable memory/claim IDs and
+        any compact projection envelope travel in ``payload``.  The method is
+        also useful to adapters that have already committed the canonical
+        mutation, but canonical writers should call ``_enqueue_dispatch_in_tx``
+        in their transaction.
+        """
+        if not canonical_mutation_id:
+            raise ValueError("canonical_mutation_id is required")
+        with self.transaction() as conn:
+            dispatch_id = self._enqueue_dispatch_in_tx(
+                conn,
+                "PROJECTION",
+                canonical_mutation_id,
+                tenant_id,
+                task_queue=task_queue,
+                available_at=available_at,
+                payload=payload,
+                aggregate_revision=aggregate_revision,
+            )
+        return dispatch_id or None
+
+    def enqueue_code_ingest_dispatch(
+        self,
+        *,
+        job_id: str,
+        tenant_id: str,
+        available_at: datetime | None = None,
+        task_queue: str | None = None,
+        payload: dict[str, Any] | None = None,
+        aggregate_revision: int | None = None,
+    ) -> str | None:
+        """Enqueue an opaque code-ingest job on the dedicated Temporal queue."""
+        if not job_id:
+            raise ValueError("job_id is required")
+        with self.transaction() as conn:
+            dispatch_id = self._enqueue_dispatch_in_tx(
+                conn,
+                "CODE_INGEST",
+                job_id,
+                tenant_id,
+                task_queue=task_queue,
+                available_at=available_at,
+                payload=payload,
+                aggregate_revision=aggregate_revision,
+            )
+        return dispatch_id or None
+
+    def get_dispatch(
+        self,
+        dispatch_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Read one dispatch envelope for a Temporal Activity.
+
+        Projection Activities use this envelope to obtain the canonical
+        mutation ID, stable IDs/revision, and compact payload persisted by the
+        same PostgreSQL transaction that changed canonical state.
+        """
+        if not dispatch_id:
+            return None
+        sql = "SELECT * FROM workflow_dispatches WHERE dispatch_id = ?"
+        params: list[Any] = [dispatch_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        return self.get_conn().execute(sql, tuple(params)).fetchone()
+
+    def get_dispatch_for_aggregate(
+        self,
+        workflow_type: str,
+        aggregate_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the newest dispatch for an aggregate as a compatibility lookup."""
+        sql = "SELECT * FROM workflow_dispatches WHERE workflow_type = ? AND aggregate_id = ?"
+        params: list[Any] = [workflow_type, aggregate_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY generation DESC LIMIT 1"
+        return self.get_conn().execute(sql, tuple(params)).fetchone()
 
     def enqueue_task(
         self,
@@ -323,35 +461,73 @@ class PostgresStore(ControlPlaneQueries):
             self._enqueue_dispatch_in_tx(conn, "CONSOLIDATION", task_id, tenant_id)
             return task_id
 
-    def claim_dispatches(self, *, limit: int = 32) -> list[dict[str, Any]]:
-        """Claim work with SKIP LOCKED so dispatcher replicas cannot double-start it."""
+    def claim_dispatches(
+        self,
+        *,
+        limit: int = 32,
+        lease_seconds: int = 300,
+        lease_owner: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Claim due work with fenced leases so dispatcher replicas cannot double-start it."""
+        if limit < 1:
+            return []
+        lease_seconds = max(1, int(lease_seconds))
+        owner = lease_owner or f"dispatcher-{uuid.uuid4().hex}"
         with self.transaction() as conn:
             # A dispatcher can die after claiming a row but before it contacts
-            # Temporal.  Returning only old claims prevents a permanently
-            # wedged outbox while leaving in-flight network calls untouched.
+            # Temporal.  Expired claims are made available again, while an
+            # active lease remains fenced from other dispatcher replicas.
             conn.execute(
-                "UPDATE workflow_dispatches SET status = 'PENDING', updated_at = CURRENT_TIMESTAMP "
-                "WHERE status = 'DISPATCHING' "
-                "AND updated_at < CURRENT_TIMESTAMP - INTERVAL '5 minutes'"
+                "UPDATE workflow_dispatches SET status = 'PENDING', claim_token = NULL, "
+                "lease_owner = NULL, claimed_until = NULL, updated_at = CURRENT_TIMESTAMP "
+                "WHERE status = 'DISPATCHING' AND ("
+                "(claimed_until IS NOT NULL AND claimed_until <= CURRENT_TIMESTAMP) OR "
+                "(claimed_until IS NULL AND updated_at < CURRENT_TIMESTAMP - INTERVAL '5 minutes')"
+                ")"
             )
-            rows = conn.execute(
-                "WITH picked AS (SELECT dispatch_id FROM workflow_dispatches "
-                "WHERE status = 'PENDING' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT ?) "
-                "UPDATE workflow_dispatches d SET status = 'DISPATCHING', attempts = attempts + 1, "
-                "updated_at = CURRENT_TIMESTAMP FROM picked WHERE d.dispatch_id = picked.dispatch_id "
-                "RETURNING d.*",
+            picked = conn.execute(
+                "SELECT dispatch_id FROM workflow_dispatches "
+                "WHERE status = 'PENDING' AND available_at <= CURRENT_TIMESTAMP "
+                "ORDER BY available_at, created_at LIMIT ? FOR UPDATE SKIP LOCKED",
                 (limit,),
             ).fetchall()
-        return [dict(row) for row in rows]
+            rows: list[dict[str, Any]] = []
+            for picked_row in picked:
+                token = uuid.uuid4().hex
+                row = conn.execute(
+                    "UPDATE workflow_dispatches SET status = 'DISPATCHING', "
+                    "attempts = attempts + 1, claim_token = ?, lease_owner = ?, "
+                    "claimed_until = CURRENT_TIMESTAMP + (? * INTERVAL '1 second'), "
+                    "updated_at = CURRENT_TIMESTAMP WHERE dispatch_id = ? AND status = 'PENDING' "
+                    "RETURNING *",
+                    (token, owner, lease_seconds, picked_row["dispatch_id"]),
+                ).fetchone()
+                if row:
+                    rows.append(dict(row))
+        return rows
 
-    def mark_dispatch_started(self, dispatch_id: str, run_id: str | None = None) -> None:
+    def mark_dispatch_started(
+        self,
+        dispatch_id: str,
+        run_id: str | None = None,
+        *,
+        claim_token: str,
+    ) -> bool:
+        if not claim_token:
+            raise ValueError("claim_token is required to mark a dispatch started")
+        where = "dispatch_id = ? AND status = 'DISPATCHING'"
+        params: list[Any] = [run_id, dispatch_id]
+        where += " AND claim_token = ?"
+        params.append(claim_token)
         with self.transaction() as conn:
-            conn.execute(
+            result = conn.execute(
                 "UPDATE workflow_dispatches SET status = 'STARTED', workflow_run_id = ?, "
-                "dispatched_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
-                "WHERE dispatch_id = ? AND status = 'DISPATCHING'",
-                (run_id, dispatch_id),
+                "dispatched_at = CURRENT_TIMESTAMP, claimed_until = NULL, "
+                "claim_token = NULL, lease_owner = NULL, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE {where}",
+                tuple(params),
             )
+        return result.rowcount > 0
 
     def mark_aggregate_dispatches_complete(
         self,
@@ -362,13 +538,59 @@ class PostgresStore(ControlPlaneQueries):
         with self.transaction() as conn:
             conn.execute(
                 "UPDATE workflow_dispatches SET status = 'COMPLETE', "
-                "updated_at = CURRENT_TIMESTAMP WHERE workflow_type = ? "
+                "completed_at = CURRENT_TIMESTAMP, claim_token = NULL, lease_owner = NULL, "
+                "claimed_until = NULL, updated_at = CURRENT_TIMESTAMP WHERE workflow_type = ? "
                 "AND aggregate_id = ? "
                 "AND status IN ('PENDING', 'DISPATCHING', 'STARTED')",
                 (workflow_type, aggregate_id),
             )
 
-    def release_dispatch(self, dispatch_id: str, error: str) -> None:
+    def mark_aggregate_dispatches_dead(
+        self,
+        workflow_type: str,
+        aggregate_id: str,
+        error: str,
+        *,
+        failure_class: str = "WORKFLOW_TERMINAL",
+    ) -> None:
+        """Mark active dispatches terminal when their workflow has failed."""
+
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE workflow_dispatches SET status = 'DEAD', last_error = ?, "
+                "failure_class = ?, failure_count = failure_count + 1, "
+                "failed_at = CURRENT_TIMESTAMP, claim_token = NULL, lease_owner = NULL, "
+                "claimed_until = NULL, updated_at = CURRENT_TIMESTAMP "
+                "WHERE workflow_type = ? AND aggregate_id = ? "
+                "AND status IN ('PENDING', 'DISPATCHING', 'STARTED')",
+                (error[:1000], failure_class[:100], workflow_type, aggregate_id),
+            )
+
+    def complete_dispatch(self, dispatch_id: str, *, claim_token: str | None = None) -> bool:
+        """Mark one dispatch complete, fenced to its current claim when supplied."""
+        where = "dispatch_id = ? AND status IN ('DISPATCHING', 'STARTED')"
+        params: list[Any] = [dispatch_id]
+        if claim_token:
+            where += " AND claim_token = ?"
+            params.append(claim_token)
+        with self.transaction() as conn:
+            result = conn.execute(
+                "UPDATE workflow_dispatches SET status = 'COMPLETE', "
+                "completed_at = CURRENT_TIMESTAMP, claim_token = NULL, lease_owner = NULL, "
+                "claimed_until = NULL, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE {where}",
+                tuple(params),
+            )
+        return result.rowcount > 0
+
+    def release_dispatch(
+        self,
+        dispatch_id: str,
+        error: str,
+        *,
+        claim_token: str,
+        delay_seconds: int | None = None,
+    ) -> bool:
         """Release only a claim still owned by the dispatcher.
 
         A workflow can finish between ``start_workflow`` reaching Temporal
@@ -376,23 +598,83 @@ class PostgresStore(ControlPlaneQueries):
         marks the row COMPLETE first; an unconditional update here would
         incorrectly reopen completed work.
         """
+        if not claim_token:
+            raise ValueError("claim_token is required to release a dispatch")
+        where = "dispatch_id = ? AND status = 'DISPATCHING'"
+        params: list[Any] = [error[:1000]]
+        if delay_seconds is None:
+            available_sql = (
+                "CURRENT_TIMESTAMP + LEAST(POWER(2, LEAST(failure_count, 10)) "
+                "* INTERVAL '1 second', INTERVAL '5 minutes')"
+            )
+        else:
+            available_sql = "CURRENT_TIMESTAMP + (? * INTERVAL '1 second')"
+            params.append(max(0, int(delay_seconds)))
+        params.append(dispatch_id)
+        where += " AND claim_token = ?"
+        params.append(claim_token)
         with self.transaction() as conn:
-            conn.execute(
+            result = conn.execute(
                 "UPDATE workflow_dispatches SET status = 'PENDING', last_error = ?, "
-                "updated_at = CURRENT_TIMESTAMP WHERE dispatch_id = ? "
-                "AND status = 'DISPATCHING'",
-                (error[:1000], dispatch_id),
+                "failure_class = 'DISPATCH_TRANSIENT', failure_count = failure_count + 1, "
+                "available_at = "
+                f"{available_sql}, claim_token = NULL, lease_owner = NULL, "
+                "claimed_until = NULL, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE {where}",
+                tuple(params),
             )
+        return result.rowcount > 0
 
-    def mark_dispatch_failed(self, dispatch_id: str, error: str) -> None:
+    def mark_dispatch_failed(
+        self,
+        dispatch_id: str,
+        error: str,
+        *,
+        claim_token: str,
+        failure_class: str = "DISPATCH_TERMINAL",
+    ) -> bool:
         """Quarantine a poison outbox row instead of retrying it forever."""
+        if not claim_token:
+            raise ValueError("claim_token is required to fail a dispatch")
+        where = "dispatch_id = ? AND status = 'DISPATCHING'"
+        params: list[Any] = [error[:1000], failure_class[:100], dispatch_id]
+        where += " AND claim_token = ?"
+        params.append(claim_token)
         with self.transaction() as conn:
-            conn.execute(
-                "UPDATE workflow_dispatches SET status = 'FAILED', "
-                "last_error = ?, updated_at = CURRENT_TIMESTAMP "
-                "WHERE dispatch_id = ?",
-                (error[:1000], dispatch_id),
+            result = conn.execute(
+                "UPDATE workflow_dispatches SET status = 'DEAD', "
+                "last_error = ?, failure_class = ?, failure_count = failure_count + 1, "
+                "failed_at = CURRENT_TIMESTAMP, claim_token = NULL, lease_owner = NULL, "
+                "claimed_until = NULL, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE {where}",
+                tuple(params),
             )
+        return result.rowcount > 0
+
+    def mark_dispatch_dead(
+        self,
+        dispatch_id: str,
+        error: str,
+        *,
+        failure_class: str = "WORKFLOW_TERMINAL",
+    ) -> bool:
+        """Record a terminal Temporal failure after the lease was acknowledged.
+
+        Dispatcher-owned transitions require the claim token.  Once Temporal
+        has accepted a workflow, the dispatcher clears that token; the
+        workflow's terminal bookkeeping therefore uses this separate method and
+        only touches the same dispatch row in an active state.
+        """
+        with self.transaction() as conn:
+            result = conn.execute(
+                "UPDATE workflow_dispatches SET status = 'DEAD', "
+                "last_error = ?, failure_class = ?, failure_count = failure_count + 1, "
+                "failed_at = CURRENT_TIMESTAMP, claim_token = NULL, lease_owner = NULL, "
+                "claimed_until = NULL, updated_at = CURRENT_TIMESTAMP "
+                "WHERE dispatch_id = ? AND status IN ('PENDING', 'DISPATCHING', 'STARTED')",
+                (error[:1000], failure_class[:100], dispatch_id),
+            )
+        return result.rowcount > 0
 
     def repair_dispatches(self, *, limit: int = 200) -> dict[str, int]:
         """Create missing workflow outbox rows without duplicating active work.

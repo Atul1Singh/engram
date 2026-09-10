@@ -57,6 +57,7 @@ class IngestRequest(BaseModel):
     source: str = Field(default="client", max_length=32)
     session_summary: str | None = Field(default=None, max_length=MAX_SESSION_SUMMARY_LENGTH)
     session_context: str | None = Field(default=None, max_length=MAX_SESSION_CONTEXT_LENGTH)
+    force_store: bool = False
 
     def effective_pair(self) -> TurnPair:
         if self.turn_pair is not None:
@@ -80,6 +81,7 @@ class IngestResponse(BaseModel):
     event_id: str
     pair_id: str
     status: str
+    projection_status: Literal["PENDING", "PROJECTING", "INDEXED", "FAILED"] = "PENDING"
 
 
 class QueryRequest(BaseModel):
@@ -95,6 +97,12 @@ class QueryResponse(BaseModel):
     answer: str
     session_id: str | None = None
     retrieval_metadata: dict[str, Any]
+    answerability: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    verification_rejections: list[str] = Field(default_factory=list)
+    route_metadata: dict[str, Any] = Field(default_factory=dict)
+    projection_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatCompletionMessage(BaseModel):
@@ -133,6 +141,10 @@ class ChatCompletionResponse(BaseModel):
     answer: str
     session_id: str
     retrieval_metadata: dict[str, Any]
+    answerability: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    verification_rejections: list[str] = Field(default_factory=list)
     finish_reason: str = "stop"
 
 

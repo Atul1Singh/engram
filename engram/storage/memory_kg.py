@@ -163,6 +163,257 @@ class InMemoryKnowledgeGraph:
             )
 
     # ------------------------------------------------------------------
+    # Canonical PostgreSQL projection ----------------------------------
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _projection_revision(revision: int) -> int:
+        try:
+            value = int(revision)
+        except (TypeError, ValueError) as err:
+            raise ValueError("projection revision must be an integer") from err
+        if value < 0:
+            raise ValueError("projection revision must be non-negative")
+        return value
+
+    def upsert_memory_projection(
+        self,
+        *,
+        memory_id: str,
+        revision: int,
+        properties: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a stable-ID, revision-guarded memory projection in memory."""
+        if not memory_id:
+            raise ValueError("memory_id is required for projection")
+        tid = tenant_id or current_tenant_id()
+        incoming = self._projection_revision(revision)
+        key = (tid, f"memory:{memory_id}")
+        props = dict(properties or {})
+        for field_name in ("tenant_id", "memory_id", "projected_revision"):
+            props.pop(field_name, None)
+        props.setdefault("status", "ACTIVE")
+        with self._lock:
+            existing = self._nodes.get(key, {})
+            current = int(existing.get("projected_revision", -1))
+            if current > incoming:
+                return {
+                    "node": dict(existing),
+                    "applied": False,
+                    "projected_revision": current,
+                }
+            merged = {
+                **existing,
+                **props,
+                "source_uri": props.get(
+                    "source_uri", existing.get("source_uri", f"mem://memory/{memory_id}")
+                ),
+                "tenant_id": tid,
+                "memory_id": memory_id,
+                "projected_revision": incoming,
+            }
+            self._nodes[key] = merged
+            return {"node": dict(merged), "applied": True, "projected_revision": incoming}
+
+    def delete_memory_projection(
+        self,
+        *,
+        memory_id: str,
+        revision: int,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Retain a keyed tombstone so late older projections cannot resurrect it."""
+        if not memory_id:
+            raise ValueError("memory_id is required for projection")
+        tid = tenant_id or current_tenant_id()
+        incoming = self._projection_revision(revision)
+        key = (tid, f"memory:{memory_id}")
+        with self._lock:
+            existing = self._nodes.get(key, {})
+            current = int(existing.get("projected_revision", -1))
+            if current > incoming:
+                return {
+                    "node": dict(existing),
+                    "applied": False,
+                    "projected_revision": current,
+                }
+            merged = {
+                **existing,
+                "source_uri": existing.get("source_uri", f"mem://{memory_id}"),
+                "tenant_id": tid,
+                "memory_id": memory_id,
+                "status": "DELETED",
+                "projected_revision": incoming,
+            }
+            self._nodes[key] = merged
+            return {"node": dict(merged), "applied": True, "projected_revision": incoming}
+
+    def upsert_claim_projection(
+        self,
+        *,
+        claim_id: str,
+        subject_memory_id: str,
+        object_memory_id: str,
+        predicate: str,
+        revision: int,
+        properties: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a stable claim edge keyed by tenant and claim ID."""
+        if not claim_id:
+            raise ValueError("claim_id is required for projection")
+        if not subject_memory_id or not object_memory_id:
+            raise ValueError("subject_memory_id and object_memory_id are required")
+        if not predicate:
+            raise ValueError("predicate is required for projection")
+        tid = tenant_id or current_tenant_id()
+        incoming = self._projection_revision(revision)
+        props = dict(properties or {})
+        for field_name in (
+            "tenant_id",
+            "claim_id",
+            "projected_revision",
+            "subject_memory_id",
+            "object_memory_id",
+        ):
+            props.pop(field_name, None)
+        props.setdefault("predicate", predicate)
+        props.setdefault("relation_label", predicate)
+        props.setdefault("status", "ACTIVE")
+        with self._lock:
+            if (tid, f"memory:{subject_memory_id}") not in self._nodes or (
+                tid,
+                f"memory:{object_memory_id}",
+            ) not in self._nodes:
+                return {"edge": {}, "applied": False, "projected_revision": None}
+            existing = next(
+                (
+                    edge
+                    for edge in self._edges
+                    if edge.tenant_id == tid and edge.props.get("claim_id") == claim_id
+                ),
+                None,
+            )
+            if existing is not None:
+                current = int(existing.props.get("projected_revision", -1))
+                if current > incoming:
+                    return {
+                        "edge": dict(existing.props),
+                        "applied": False,
+                        "projected_revision": current,
+                    }
+                self._edges.remove(existing)
+            edge_props = {
+                **props,
+                "tenant_id": tid,
+                "claim_id": claim_id,
+                "subject_memory_id": subject_memory_id,
+                "object_memory_id": object_memory_id,
+                "predicate": predicate,
+                "projected_revision": incoming,
+            }
+            self._edges.append(
+                _Edge(
+                    type="RELATES_TO",
+                    subject_uri=f"memory:{subject_memory_id}",
+                    object_uri=f"memory:{object_memory_id}",
+                    relation_label=predicate,
+                    tenant_id=tid,
+                    props=edge_props,
+                )
+            )
+            return {"edge": dict(edge_props), "applied": True, "projected_revision": incoming}
+
+    def delete_claim_projection(
+        self,
+        *,
+        claim_id: str,
+        revision: int,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Delete a claim edge only when its incoming revision is current."""
+        if not claim_id:
+            raise ValueError("claim_id is required for projection")
+        tid = tenant_id or current_tenant_id()
+        incoming = self._projection_revision(revision)
+        with self._lock:
+            for edge in list(self._edges):
+                if edge.tenant_id != tid or edge.props.get("claim_id") != claim_id:
+                    continue
+                current = int(edge.props.get("projected_revision", -1))
+                if current > incoming:
+                    return {"applied": False, "projected_revision": current}
+                self._edges.remove(edge)
+                return {"applied": True, "projected_revision": incoming}
+        return {"applied": False, "projected_revision": None}
+
+    def upsert_hierarchy_projection(
+        self,
+        *,
+        hierarchy_id: str,
+        parent_memory_id: str,
+        child_memory_id: str,
+        revision: int,
+        properties: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a stable-ID, revision-aware canonical hierarchy edge."""
+
+        if not hierarchy_id or not parent_memory_id or not child_memory_id:
+            raise ValueError("hierarchy_id, parent_memory_id, and child_memory_id are required")
+        tid = tenant_id or current_tenant_id()
+        incoming = self._projection_revision(revision)
+        props = dict(properties or {})
+        with self._lock:
+            if (tid, f"memory:{parent_memory_id}") not in self._nodes or (
+                tid,
+                f"memory:{child_memory_id}",
+            ) not in self._nodes:
+                return {"edge": {}, "applied": False, "projected_revision": None}
+            existing = next(
+                (
+                    edge
+                    for edge in self._edges
+                    if edge.tenant_id == tid and edge.props.get("hierarchy_id") == hierarchy_id
+                ),
+                None,
+            )
+            if existing is not None:
+                current = int(existing.props.get("projected_revision", -1))
+                if current > incoming:
+                    return {
+                        "edge": dict(existing.props),
+                        "applied": False,
+                        "projected_revision": current,
+                    }
+                self._edges.remove(existing)
+            edge_props = {
+                **props,
+                "tenant_id": tid,
+                "hierarchy_id": hierarchy_id,
+                "projected_revision": incoming,
+            }
+            self._edges.append(
+                _Edge(
+                    type="CONTAINS",
+                    subject_uri=f"memory:{parent_memory_id}",
+                    object_uri=f"memory:{child_memory_id}",
+                    relation_label="contains",
+                    tenant_id=tid,
+                    props=edge_props,
+                )
+            )
+            return {
+                "edge": dict(edge_props),
+                "applied": True,
+                "projected_revision": incoming,
+            }
+
+    project_memory = upsert_memory_projection
+    project_claim = upsert_claim_projection
+
+    # ------------------------------------------------------------------
     # Code-map replacement and read models
     # ------------------------------------------------------------------
 
@@ -377,7 +628,8 @@ class InMemoryKnowledgeGraph:
                             "source_uri": uri,
                             "l0_abstract": node.get("l0_abstract"),
                             "score": score,
-                            "id": node.get("id"),
+                            "memory_id": node.get("memory_id"),
+                            "projected_revision": node.get("projected_revision"),
                             "node_type": node.get("node_type"),
                         },
                     )

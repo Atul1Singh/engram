@@ -107,16 +107,20 @@ async def _lifespan(app: FastAPI):
     # processes. The PostgreSQL polling workers remain available when Temporal
     # is intentionally disabled.
     legacy_workers = not state.cfg.temporal.enabled
+    legacy_fs = state.fs
+    if legacy_workers and legacy_fs is None:
+        raise RuntimeError("legacy background workers require the filesystem store")
 
     if legacy_workers and state.cfg.consolidation.poll_interval_seconds > 0:
         cons_ctx = ConsolidationContext(
             cfg=state.cfg,
             control_plane=state.control_plane,
-            fs=state.fs,
+            fs=legacy_fs,
             neo4j=state.neo4j,
             core=state.core,
             embed=state.embed,
             overview_cache=state.overview_cache,
+            memory_repository=state.memory_repository,
         )
         _cons_handle = start_consolidation(cons_ctx, redis_url=redis_url)
         log.info("consolidation worker started (leased=%s)", bool(redis_url))
@@ -131,10 +135,11 @@ async def _lifespan(app: FastAPI):
         log.info("reconciliation worker started (leased=%s)", bool(redis_url))
 
     if legacy_workers:
+        assert legacy_fs is not None
         _ingest_worker = start_durable_ingest(
             cfg=state.cfg,
             control_plane=state.control_plane,
-            fs=state.fs,
+            fs=legacy_fs,
             neo4j=state.neo4j,
             core=state.core,
             embed=state.embed,
@@ -249,26 +254,31 @@ def livez() -> PlainTextResponse:
 
 @app.get("/readyz", include_in_schema=False)
 def readyz() -> JSONResponse:
-    """Readiness probe — 200 only when every external dependency is reachable.
+    """Readiness probe for dependencies required to serve canonical memory.
 
-    Orchestrators should gate traffic on this. Failures here should
-    remove the pod from the service load balancer but NOT restart it.
+    PostgreSQL is authoritative in V2. Neo4j and Redis are reported as
+    capabilities, but their failure must not make exact canonical reads
+    unavailable or prevent durable ingestion from being accepted.
     """
     try:
         state = get_state()
     except Exception as err:
         return JSONResponse({"status": "not_ready", "reason": str(err)[:500]}, status_code=503)
-    components = {
-        "control_plane": _control_plane_ready(state),
-        "neo4j": state.neo4j.ping(),
-        "redis": state.session_cache.ping(),
-        "filesystem": state.fs.data_dir.exists(),
-    }
-    ready = all(components.values())
+    components = _component_health(state)
+    required = (
+        ("postgres", "configuration") if state.cfg.canonical_memory.enabled else tuple(components)
+    )
+    ready = all(components.get(name, False) for name in required)
     return JSONResponse(
         {
             "status": "ready" if ready else "not_ready",
             "components": components,
+            "required_components": list(required),
+            "degraded_capabilities": [
+                name
+                for name, available in components.items()
+                if not available and name not in required
+            ],
             "breakers": breaker_snapshot(),
         },
         status_code=200 if ready else 503,
@@ -284,12 +294,28 @@ def health() -> schemas.HealthResponse:
     except Exception:
         log.exception("failed to build app state")
         return schemas.HealthResponse(status="unavailable", components={"startup": False})
-    components["control_plane"] = _control_plane_ready(state)
-    components["neo4j"] = state.neo4j.ping()
-    components["redis"] = state.session_cache.ping()
-    components["filesystem"] = state.fs.data_dir.exists()
+    components.update(_component_health(state))
     overall = "healthy" if all(components.values()) else "degraded"
     return schemas.HealthResponse(status=overall, components=components)
+
+
+def _component_health(state: AppState) -> dict[str, bool]:
+    components = {
+        "postgres": _control_plane_ready(state),
+        "configuration": True,
+        "neo4j_projection": _safe_ping(state.neo4j),
+        "redis_cache": _safe_ping(state.session_cache),
+    }
+    if not state.cfg.canonical_memory.enabled:
+        components["filesystem"] = bool(state.fs and state.fs.data_dir.exists())
+    return components
+
+
+def _safe_ping(component: object) -> bool:
+    try:
+        return bool(component.ping())  # type: ignore[attr-defined]
+    except Exception:
+        return False
 
 
 def _control_plane_ready(state: AppState) -> bool:
@@ -346,7 +372,12 @@ def ingest(req: schemas.IngestRequest) -> JSONResponse:
         payload=req.model_dump(),
         tenant_id=tid,
     )
-    response = schemas.IngestResponse(event_id=event_id, pair_id=pid, status="RECEIVED")
+    response = schemas.IngestResponse(
+        event_id=event_id,
+        pair_id=pid,
+        status="RECEIVED",
+        projection_status="PENDING",
+    )
     return JSONResponse(content=response.model_dump(), status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -377,7 +408,14 @@ def ingest_batch(batch: list[schemas.IngestRequest]) -> JSONResponse:
             payload=req.model_dump(),
             tenant_id=tid,
         )
-        results.append({"event_id": event_id, "pair_id": pid, "status": "RECEIVED"})
+        results.append(
+            {
+                "event_id": event_id,
+                "pair_id": pid,
+                "status": "RECEIVED",
+                "projection_status": "PENDING",
+            }
+        )
     return JSONResponse(content=results, status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -429,12 +467,25 @@ def query(req: schemas.QueryRequest):
             decision=md.l0_decision,
             reason=(md.l0_reason or "").split(":", 1)[0],
         ).inc()
+    metrics_mod.answerability.labels(state=result.answerability).inc()
+    for rejection in md.missing_evidence:
+        reason = rejection.split(":", 1)[0][:80] or "unknown"
+        metrics_mod.canonical_verification_rejections.labels(reason=reason).inc()
 
     if not req.stream:
         return schemas.QueryResponse(
             answer=result.answer,
             session_id=req.session_id,
             retrieval_metadata=md.to_dict(),
+            answerability=result.answerability,
+            sources=[item.model_dump(mode="json") for item in result.verified_evidence],
+            conflicts=list(md.conflicts),
+            verification_rejections=list(md.missing_evidence),
+            route_metadata={
+                "selected": md.retrieval_route,
+                "attempted": list(md.routes_attempted),
+            },
+            projection_metadata={"canonical_revision": md.canonical_revision},
         )
 
     # Streaming: emit the buffered answer as a single SSE event and close.

@@ -110,7 +110,7 @@ def resilient(
     """Decorator: apply a circuit breaker + bounded exponential-backoff retry.
 
     Usage:
-        @resilient(breaker="ollama_cloud", max_attempts=3)
+        @resilient(breaker="muse_spark", max_attempts=3)
         def call_model(...): ...
 
     Failures bump the named breaker; after `failure_threshold` failures the

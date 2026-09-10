@@ -13,11 +13,14 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
+from slugify import slugify
 
 from engram.api import schemas
 from engram.api.auth import AuthDep
 from engram.codegraph import CODE_SUFFIXES, CodeSourceFile, analyze_project, attach_embeddings
 from engram.deps import get_state
+from engram.ingest.code_ingest import enqueue_code_archive
+from engram.projection_status import projection_status_for_event
 from engram.tenancy import current_tenant_id
 from engram.uri import pair_id as pair_id_fn
 
@@ -25,6 +28,8 @@ router = APIRouter(prefix="/api/v1/ingest/bulk", tags=["ingest"], dependencies=[
 
 MAX_BULK_ROWS = 1000
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_ZIP_MEMBER_BYTES = 10 * 1024 * 1024
+MAX_ZIP_EXPANDED_BYTES = 50 * 1024 * 1024
 
 
 class BulkRejectedRow(BaseModel):
@@ -85,6 +90,7 @@ class _Accepted:
 async def create_bulk_job(
     file: Annotated[UploadFile, File()],
     dry_run: Annotated[bool, Form()] = False,
+    force_store: Annotated[bool, Form()] = False,
     session_id: Annotated[str | None, Form()] = None,
     project_name: Annotated[str | None, Form()] = None,
     file_format: Annotated[Literal["jsonl", "csv", "zip"] | None, Form()] = None,
@@ -123,45 +129,60 @@ async def create_bulk_job(
     project_uri: str | None = None
     code_items: list[dict[str, Any]] = []
     code_failed = False
+    queue_code_ingest = bool(code_sources and state.cfg.canonical_memory.enabled and not dry_run)
     if code_sources:
-        graph = analyze_project((project_name or "").strip(), code_sources, core=state.core)
-        project_uri = graph.project_uri
-        if graph.ok and not dry_run:
-            try:
-                attach_embeddings(graph, state.embed)
-                state.neo4j.replace_code_project(
-                    project_uri=project_uri,
-                    nodes=graph.storage_nodes(),
-                    edges=graph.storage_edges(),
-                    tenant_id=tenant_id,
-                )
-            except Exception as err:
-                code_failed = True
+        if queue_code_ingest:
+            project_uri = f"mem://projects/{slugify((project_name or '').strip(), separator='-')}"
+            code_items = [
+                {
+                    "row_number": index,
+                    "path": source_file.path,
+                    "status": "QUEUED",
+                    "node_count": 0,
+                    "relationship_count": 0,
+                    "error_message": None,
+                }
+                for index, source_file in enumerate(code_sources, start=1)
+            ]
+        else:
+            graph = analyze_project((project_name or "").strip(), code_sources, core=state.core)
+            project_uri = graph.project_uri
+            if graph.ok and not dry_run:
+                try:
+                    attach_embeddings(graph, state.embed)
+                    state.neo4j.replace_code_project(
+                        project_uri=project_uri,
+                        nodes=graph.storage_nodes(),
+                        edges=graph.storage_edges(),
+                        tenant_id=tenant_id,
+                    )
+                except Exception as err:
+                    code_failed = True
+                    code_items = [
+                        {
+                            "row_number": index,
+                            "path": result.path,
+                            "status": "FAILED",
+                            "node_count": result.node_count,
+                            "relationship_count": result.relationship_count,
+                            "error_message": f"Graph indexing failed: {err}",
+                        }
+                        for index, result in enumerate(graph.file_results, start=1)
+                    ]
+            if not code_items:
+                code_failed = not graph.ok
+                status_name = "VALIDATED" if dry_run else ("INDEXED" if graph.ok else "FAILED")
                 code_items = [
                     {
                         "row_number": index,
                         "path": result.path,
-                        "status": "FAILED",
+                        "status": status_name if result.status != "FAILED" else "FAILED",
                         "node_count": result.node_count,
                         "relationship_count": result.relationship_count,
-                        "error_message": f"Graph indexing failed: {err}",
+                        "error_message": result.error_message,
                     }
                     for index, result in enumerate(graph.file_results, start=1)
                 ]
-        if not code_items:
-            code_failed = not graph.ok
-            status_name = "VALIDATED" if dry_run else ("INDEXED" if graph.ok else "FAILED")
-            code_items = [
-                {
-                    "row_number": index,
-                    "path": result.path,
-                    "status": status_name if result.status != "FAILED" else "FAILED",
-                    "node_count": result.node_count,
-                    "relationship_count": result.relationship_count,
-                    "error_message": result.error_message,
-                }
-                for index, result in enumerate(graph.file_results, start=1)
-            ]
     event_ids: list[str] = []
     if not dry_run:
         for item in accepted:
@@ -175,15 +196,30 @@ async def create_bulk_job(
                 session_id=req.session_id,
                 source=req.source,
                 event_type="INGEST",
-                payload=req.model_dump(),
+                payload={**req.model_dump(), "force_store": force_store},
                 tenant_id=tenant_id,
             )
             event_ids.append(event_id)
+    if queue_code_ingest:
+        event_ids.append(
+            enqueue_code_archive(
+                state,
+                job_id=job_id,
+                tenant_id=tenant_id,
+                project_name=(project_name or "").strip(),
+                filename=file.filename or "project.zip",
+                content=raw,
+            )
+        )
 
     status_text = (
         "DRY_RUN"
         if dry_run
-        else ("QUEUED" if event_ids else ("FAILED" if code_failed else "COMPLETE"))
+        else (
+            "QUEUED"
+            if event_ids or queue_code_ingest
+            else ("FAILED" if code_failed else "COMPLETE")
+        )
     )
     state.control_plane.save_bulk_job(
         job_id=job_id,
@@ -356,21 +392,47 @@ def _parse_zip(
         zf = zipfile.ZipFile(io.BytesIO(raw))
     except zipfile.BadZipFile:
         return [], [_reject(1, "invalid ZIP archive", None)], []
+    members = [info for info in zf.infolist() if not info.is_dir()]
+    if len(members) > MAX_BULK_ROWS:
+        zf.close()
+        return (
+            [],
+            [_reject(1, f"ZIP archive is limited to {MAX_BULK_ROWS} files", None)],
+            [],
+        )
+    if sum(info.file_size for info in members) > MAX_ZIP_EXPANDED_BYTES:
+        zf.close()
+        return (
+            [],
+            [_reject(1, "ZIP expanded content limit is 50 MiB", None)],
+            [],
+        )
     logical_idx = 0
-    for info in zf.infolist():
-        if info.is_dir():
-            continue
+    for info in members:
         name = info.filename
         suffix = name.lower().rsplit(".", 1)[-1] if "." in name else ""
         if name.startswith("/") or ".." in name.replace("\\", "/").split("/"):
             rejected.append(_reject(logical_idx + 1, "unsafe ZIP member path", name))
+            continue
+        if info.flag_bits & 0x1:
+            rejected.append(
+                _reject(logical_idx + 1, "encrypted ZIP members are not supported", name)
+            )
+            continue
+        if info.file_size > MAX_ZIP_MEMBER_BYTES:
+            rejected.append(_reject(logical_idx + 1, "ZIP member limit is 10 MiB", name))
             continue
         if not name.lower().endswith((".txt", ".md", ".py", ".ts", ".tsx", ".js", ".jsx")):
             rejected.append(_reject(logical_idx + 1, "unsupported ZIP member type", name))
             continue
         logical_idx += 1
         try:
-            content = zf.read(info).decode("utf-8")
+            content_bytes = zf.read(info)
+        except (RuntimeError, zipfile.BadZipFile, OSError):
+            rejected.append(_reject(logical_idx, "cannot read ZIP member", name))
+            continue
+        try:
+            content = content_bytes.decode("utf-8")
         except UnicodeDecodeError:
             rejected.append(_reject(logical_idx, "document is not UTF-8 text", name))
             continue
@@ -397,6 +459,7 @@ def _parse_zip(
             accepted.append(_Accepted(row_number=logical_idx, request=req))
         except Exception as err:
             rejected.append(_reject(logical_idx, str(err), name))
+    zf.close()
     return accepted, rejected, code_sources
 
 
@@ -579,12 +642,13 @@ def _bulk_response(
 
 
 def _bulk_event_response(state: Any, event: dict[str, Any], *, tenant_id: str) -> BulkEventResponse:
-    outbox = state.control_plane.get_fs_outbox(event["event_id"], tenant_id=tenant_id)
     return BulkEventResponse(
         event_id=event["event_id"],
         label=_event_label(event),
         status=str(event.get("status") or "RECEIVED"),
-        graph_status=(str(outbox["state"]) if outbox else None),
+        graph_status=projection_status_for_event(
+            state, str(event["event_id"]), tenant_id=tenant_id
+        ),
         retry_count=int(event.get("retry_count") or 0),
         error_message=event.get("error_message"),
         created_at=_timestamp_string(event.get("created_at")),

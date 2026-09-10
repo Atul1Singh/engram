@@ -1,8 +1,8 @@
-"""`engram rebuild-kg` — reconstruct Neo4j from the filesystem + extractions (§2.3).
+"""Reconstruct the replaceable Neo4j projection.
 
-The filesystem holds the canonical node content; the control-plane
-`extractions` table holds the source-of-truth for semantic edges (RELATES_TO). Together
-they fully reconstruct the KG. This routine:
+V2 rebuilds every conversational and code node/relationship from canonical
+PostgreSQL. The filesystem implementation remains available only when the
+legacy runtime is explicitly configured.
 
   1. Wipes every :Node in Neo4j.
   2. Walks the filesystem for every .md, re-inserts the node + CONTAINS edges.
@@ -18,6 +18,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from engram import frontmatter
 from engram import uri as uri_mod
@@ -25,6 +26,7 @@ from engram.config import EngramConfig
 from engram.models.embeddings import EmbeddingService
 from engram.storage import build_control_plane_store
 from engram.storage.filesystem import FilesystemStore
+from engram.storage.memory_repository import MemoryRepository
 from engram.storage.neo4j_store import Neo4jStore
 from engram.storage.postgres import PostgresStore
 from engram.tenancy import DEFAULT_TENANT_ID
@@ -33,11 +35,23 @@ log = logging.getLogger(__name__)
 
 
 def rebuild(cfg: EngramConfig) -> dict[str, int]:
-    fs = FilesystemStore(cfg.filesystem.data_dir)
     neo4j = Neo4jStore(cfg.knowledge_graph)
     neo4j.ensure_indexes()
     embed = EmbeddingService.get(cfg.gating)
     control_plane = build_control_plane_store(cfg)
+    if cfg.canonical_memory.enabled:
+        try:
+            return _rebuild_canonical(
+                neo4j=neo4j,
+                repository=MemoryRepository(control_plane),
+                control_plane=control_plane,
+                embed=embed,
+            )
+        finally:
+            neo4j.close()
+            control_plane.close()
+
+    fs = FilesystemStore(cfg.filesystem.data_dir)
     stats = {"nodes_written": 0, "edges_written": 0, "failed": 0}
 
     # Wipe existing :Node entries
@@ -136,6 +150,124 @@ def rebuild(cfg: EngramConfig) -> dict[str, int]:
     close_control_plane = getattr(control_plane, "close", None)
     if callable(close_control_plane):
         close_control_plane()
+    return stats
+
+
+def _rebuild_canonical(
+    *,
+    neo4j: Neo4jStore,
+    repository: MemoryRepository,
+    control_plane: PostgresStore,
+    embed: EmbeddingService,
+) -> dict[str, int]:
+    """Rebuild all Neo4j V2 state exclusively from PostgreSQL snapshots."""
+
+    from engram.tenancy import TenantRegistry
+
+    stats = {"nodes_written": 0, "edges_written": 0, "failed": 0}
+    with neo4j.writer().session() as session:
+        session.run("MATCH (n:Node) DETACH DELETE n").consume()
+
+    tenant_ids = [
+        tenant.tenant_id
+        for tenant in TenantRegistry(control_plane).list()
+        if tenant.status == "ACTIVE"
+    ]
+    for tenant_id in tenant_ids:
+        nodes: list[Any] = []
+        cursor: str | None = None
+        while True:
+            page = repository.list_memories(
+                tenant_id=tenant_id,
+                limit=500,
+                cursor=cursor,
+            )
+            nodes.extend(page.nodes)
+            cursor = page.next_cursor
+            if cursor is None:
+                break
+
+        snapshots = {}
+        for node in nodes:
+            snapshot = repository.get_current_state(
+                node.id,
+                tenant_id=tenant_id,
+                include_historical_claims=True,
+                require_current_overview=False,
+            )
+            if snapshot is None:
+                stats["failed"] += 1
+                continue
+            snapshots[node.id] = snapshot
+            version = snapshot.current_version
+            abstract = (
+                version.abstract
+                if version and version.abstract
+                else (version.body[:500] if version else node.canonical_name or "")
+            )
+            properties = {
+                "canonical_uri": node.canonical_uri,
+                "source_uri": node.canonical_uri,
+                "canonical_name": node.canonical_name,
+                "display_name": node.canonical_name,
+                "memory_type": node.memory_type,
+                "node_type": node.memory_type,
+                "status": node.status,
+                "l0_abstract": abstract,
+                "l0_embedding": embed.embed(abstract[:2000] or str(node.id)),
+                "retrieval_weight": 1.0 if node.status == "ACTIVE" else 0.0,
+                **{
+                    key: value
+                    for key, value in node.metadata.items()
+                    if value is None or isinstance(value, (str, int, float, bool))
+                },
+            }
+            neo4j.upsert_memory_projection(
+                memory_id=str(node.id),
+                revision=node.revision,
+                properties=properties,
+                tenant_id=tenant_id,
+            )
+            stats["nodes_written"] += 1
+
+        seen_claims: set[str] = set()
+        seen_hierarchy: set[str] = set()
+        for snapshot in snapshots.values():
+            revision = snapshot.node.revision
+            for claim in snapshot.claims:
+                claim_id = str(claim.id)
+                if claim_id in seen_claims or claim.status != "ACTIVE":
+                    continue
+                seen_claims.add(claim_id)
+                if claim.object_entity_id is None:
+                    continue
+                neo4j.upsert_claim_projection(
+                    claim_id=claim_id,
+                    subject_memory_id=str(claim.subject_id),
+                    object_memory_id=str(claim.object_entity_id),
+                    predicate=claim.predicate,
+                    revision=revision,
+                    properties={
+                        "status": claim.status,
+                        "confidence": claim.confidence,
+                    },
+                    tenant_id=tenant_id,
+                )
+                stats["edges_written"] += 1
+            for hierarchy in (*snapshot.parents, *snapshot.children):
+                hierarchy_id = str(hierarchy.id)
+                if hierarchy_id in seen_hierarchy:
+                    continue
+                seen_hierarchy.add(hierarchy_id)
+                neo4j.upsert_hierarchy_projection(
+                    hierarchy_id=hierarchy_id,
+                    parent_memory_id=str(hierarchy.parent_id),
+                    child_memory_id=str(hierarchy.child_id),
+                    revision=revision,
+                    properties={"position": hierarchy.position},
+                    tenant_id=tenant_id,
+                )
+                stats["edges_written"] += 1
     return stats
 
 

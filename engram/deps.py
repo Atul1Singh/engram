@@ -8,6 +8,7 @@ status without failing startup).
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from engram.audit import AuditLog
@@ -22,6 +23,7 @@ from engram.retrieval.orchestrator import OrchestratorContext
 from engram.storage import build_control_plane_store
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.memory_kg import InMemoryKnowledgeGraph
+from engram.storage.memory_repository import MemoryRepository
 from engram.storage.neo4j_store import Neo4jStore
 from engram.storage.postgres import PostgresStore
 from engram.storage.redis_cache import SessionCache
@@ -32,7 +34,7 @@ from engram.tenancy import TenantRegistry
 class AppState:
     cfg: EngramConfig
     control_plane: PostgresStore
-    fs: FilesystemStore
+    fs: FilesystemStore | None
     neo4j: Neo4jStore | InMemoryKnowledgeGraph
     session_cache: SessionCache
     core: CoreModelProvider
@@ -42,6 +44,8 @@ class AppState:
     audit: AuditLog
     embedding_cache: EmbeddingCache
     overview_cache: OverviewCache
+    memory_repository: MemoryRepository | None = None
+    code_ingest_handler: Callable[[str], str] | None = None
 
 
 _lock = threading.Lock()
@@ -51,7 +55,12 @@ _state: AppState | None = None
 def build_state(cfg: EngramConfig | None = None) -> AppState:
     cfg = cfg or get_config()
     control_plane = build_control_plane_store(cfg)
-    fs = FilesystemStore(cfg.filesystem.data_dir, create_dirs=cfg.filesystem.create_dirs)
+    fs = (
+        None
+        if cfg.canonical_memory.enabled
+        else FilesystemStore(cfg.filesystem.data_dir, create_dirs=cfg.filesystem.create_dirs)
+    )
+    memory_repository = MemoryRepository(control_plane)
     if cfg.knowledge_graph.backend == "memory":
         neo4j: Neo4jStore | InMemoryKnowledgeGraph = InMemoryKnowledgeGraph()
     else:
@@ -70,9 +79,10 @@ def build_state(cfg: EngramConfig | None = None) -> AppState:
     tenant_registry = TenantRegistry(control_plane)
     tenant_registry.ensure_default(legacy_api_key=cfg.api.api_key)
     audit = AuditLog(control_plane)
-    return AppState(
+    state = AppState(
         cfg=cfg,
         control_plane=control_plane,
+        memory_repository=memory_repository,
         fs=fs,
         neo4j=neo4j,
         session_cache=session_cache,
@@ -84,6 +94,11 @@ def build_state(cfg: EngramConfig | None = None) -> AppState:
         embedding_cache=embed_cache,
         overview_cache=overview_cache,
     )
+    if cfg.canonical_memory.enabled:
+        from engram.ingest.code_ingest import process_code_ingest_job
+
+        state.code_ingest_handler = lambda job_id: process_code_ingest_job(state, job_id)
+    return state
 
 
 def get_state() -> AppState:
@@ -105,6 +120,10 @@ def reset_state() -> None:
 
 
 def make_ingest_context(state: AppState) -> IngestContext:
+    if state.fs is None:
+        raise RuntimeError(
+            "legacy filesystem ingestion is disabled; use the canonical Temporal activities"
+        )
     return IngestContext(
         cfg=state.cfg,
         control_plane=state.control_plane,
@@ -123,4 +142,5 @@ def make_orchestrator_context(state: AppState) -> OrchestratorContext:
         core=state.core,
         frontier=state.frontier,
         embed=state.embed,
+        memory_repository=state.memory_repository,
     )

@@ -13,9 +13,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
+from uuid import uuid4
 
 _session_id: ContextVar[str | None] = ContextVar("engram_model_session_id", default=None)
 _HEADER_VALUE = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
+_FALLBACK_SESSION_ID = f"engram-process-{uuid4().hex}"
 
 
 @contextmanager
@@ -43,8 +45,7 @@ def opencode_headers(api_base: str | None) -> dict[str, str]:
     if not api_base or "opencode.ai" not in api_base.lower():
         return {}
     session_id = _session_id.get()
-    if not session_id:
-        return {"User-Agent": "engram/0.1.0"}
+    session_id = session_id or _FALLBACK_SESSION_ID
     return {
         "User-Agent": "engram/0.1.0",
         "x-opencode-session": session_id,

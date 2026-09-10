@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from engram.api.auth import AuthDep
 from engram.deps import get_state
+from engram.projection_status import projection_status_for_event
 from engram.tenancy import current_tenant_id
 
 router = APIRouter(prefix="/api/v1/events", tags=["events"], dependencies=[AuthDep])
@@ -16,6 +17,24 @@ class EventResponse(BaseModel):
     event_id: str
     status: str
     retry_count: int
+    projection_status: str
+
+
+@router.get("/{event_id}", response_model=EventResponse)
+def get_event(event_id: str) -> EventResponse:
+    state = get_state()
+    tenant_id = current_tenant_id()
+    event = state.control_plane.get_event(event_id, tenant_id=tenant_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    return EventResponse(
+        event_id=event_id,
+        status=str(event["status"]),
+        retry_count=int(event.get("retry_count") or 0),
+        projection_status=(
+            projection_status_for_event(state, event_id, tenant_id=tenant_id) or "PENDING"
+        ),
+    )
 
 
 @router.post("/{event_id}/retry", response_model=EventResponse)
@@ -45,4 +64,7 @@ def retry_event(event_id: str) -> EventResponse:
         event_id=event_id,
         status=refreshed["status"],
         retry_count=refreshed.get("retry_count", 0),
+        projection_status=(
+            projection_status_for_event(state, event_id, tenant_id=tenant_id) or "PENDING"
+        ),
     )

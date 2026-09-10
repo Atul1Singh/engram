@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
+from typing import Any, cast
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from engram import frontmatter
 from engram.api.auth import AuthDep
 from engram.deps import get_state
 from engram.frontmatter import FrontmatterError
 from engram.tenancy import current_tenant_id
+from engram.uri import is_legacy_file_uri
 
 log = logging.getLogger(__name__)
 
@@ -21,9 +25,17 @@ router = APIRouter(prefix="/api/v1/memories", tags=["memories"], dependencies=[A
 
 class MemoryResponse(BaseModel):
     source_uri: str
-    frontmatter: dict[str, Any]
-    body: str
+    frontmatter: dict[str, Any] = Field(default_factory=dict)
+    body: str = ""
     edges: list[dict[str, Any]] | None = None
+    memory_id: str | None = None
+    canonical_uri: str | None = None
+    revision: int | None = None
+    memory_type: str | None = None
+    status: str | None = None
+    current_version: dict[str, Any] | None = None
+    claims: list[dict[str, Any]] = Field(default_factory=list)
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class MemoryListItem(BaseModel):
@@ -46,6 +58,25 @@ def list_memories(
 ) -> MemoryListResponse:
     state = get_state()
     tenant_id = current_tenant_id()
+    if state.cfg.canonical_memory.enabled:
+        repository = _require_canonical_repository(state)
+        page = repository.list_memories(
+            tenant_id=tenant_id,
+            prefix=prefix,
+            limit=limit,
+            cursor=cursor,
+        )
+        return MemoryListResponse(
+            items=[
+                MemoryListItem(
+                    source_uri=node.canonical_uri,
+                    node_type=node.memory_type,
+                    status=node.status,
+                )
+                for node in page.nodes
+            ],
+            next_cursor=page.next_cursor,
+        )
     # Prefer Neo4j for listing if possible; fall back to filesystem walk for empty KG.
     try:
         rows = state.neo4j.run_template(
@@ -80,10 +111,52 @@ def get_memory(source_uri: str) -> MemoryResponse:
         source_uri = f"mem://{source_uri.lstrip('/')}"
     state = get_state()
     tenant_id = current_tenant_id()
-    if not state.fs.exists(source_uri):
+    if state.cfg.canonical_memory.enabled:
+        repository = _require_canonical_repository(state)
+        node = repository.resolve_memory_ref(
+            source_uri,
+            tenant_id=tenant_id,
+            include_historical=True,
+        )
+        if node is None:
+            status_code = (
+                state.cfg.canonical_memory.legacy_uri_status_code
+                if is_legacy_file_uri(source_uri)
+                else 404
+            )
+            detail = (
+                "legacy filesystem memory references are retired"
+                if status_code == 410
+                else f"memory not found: {source_uri}"
+            )
+            raise HTTPException(status_code=status_code, detail=detail)
+        memory = repository.get_current_state(
+            node.id,
+            tenant_id=tenant_id,
+            include_historical_claims=True,
+        )
+        if memory is None:
+            raise HTTPException(status_code=404, detail=f"memory not found: {source_uri}")
+        return MemoryResponse(
+            source_uri=memory.node.canonical_uri,
+            memory_id=str(memory.node.id),
+            canonical_uri=memory.node.canonical_uri,
+            revision=memory.node.revision,
+            memory_type=memory.node.memory_type,
+            status=memory.node.status,
+            body=memory.current_version.body if memory.current_version else "",
+            current_version=_jsonable(memory.current_version),
+            claims=[_jsonable(item) for item in memory.claims],
+            evidence=[_jsonable(item) for item in memory.evidence],
+            edges=[_jsonable(item) for item in memory.claims],
+        )
+    fs = state.fs
+    if fs is None:
+        raise HTTPException(status_code=503, detail="legacy filesystem store is unavailable")
+    if not fs.exists(source_uri):
         raise HTTPException(status_code=404, detail=f"memory not found: {source_uri}")
     try:
-        raw = state.fs.read(source_uri)
+        raw = fs.read(source_uri)
         mf = frontmatter.parse(raw)
     except FrontmatterError as err:
         raise HTTPException(status_code=500, detail=f"frontmatter error: {err}") from err
@@ -121,7 +194,33 @@ def unmerge_memory(source_uri: str, request: Request) -> dict[str, Any]:
     if not source_uri.startswith("mem://"):
         source_uri = f"mem://{source_uri.lstrip('/')}"
     state = get_state()
-    if not state.fs.exists(source_uri):
+    if state.cfg.canonical_memory.enabled:
+        repository = _require_canonical_repository(state)
+        tid = current_tenant_id()
+        node = repository.resolve_memory_ref(
+            source_uri,
+            tenant_id=tid,
+            include_historical=True,
+        )
+        if node is None:
+            _raise_missing_reference(state, source_uri)
+        assert node is not None
+        task_id = state.control_plane.enqueue_task(
+            node_id=str(node.id),
+            task_type="UNMERGE_CANONICAL",
+            priority=4,
+            tenant_id=tid,
+        )
+        return {
+            "source_uri": node.canonical_uri,
+            "memory_id": str(node.id),
+            "task_id": task_id,
+            "status": "PENDING" if task_id else "ALREADY_QUEUED",
+        }
+    fs = state.fs
+    if fs is None:
+        raise HTTPException(status_code=503, detail="legacy filesystem store is unavailable")
+    if not fs.exists(source_uri):
         raise HTTPException(status_code=404, detail="memory not found")
     tid = current_tenant_id()
     task_id = state.control_plane.enqueue_task(
@@ -154,12 +253,44 @@ def retire_memory(source_uri: str, request: Request) -> dict[str, str]:
     if not source_uri.startswith("mem://"):
         source_uri = f"mem://{source_uri.lstrip('/')}"
     state = get_state()
-    if not state.fs.exists(source_uri):
+    if state.cfg.canonical_memory.enabled:
+        repository = _require_canonical_repository(state)
+        tid = current_tenant_id()
+        node = repository.resolve_memory_ref(
+            source_uri,
+            tenant_id=tid,
+            include_historical=True,
+        )
+        if node is None:
+            _raise_missing_reference(state, source_uri)
+        assert node is not None
+        retired = repository.retire_memory(
+            node.id,
+            tenant_id=tid,
+            mutation_key=f"retire:{node.id}:{get_request_id()}",
+        )
+        state.audit.record(
+            tenant_id=tid,
+            actor=_bearer_actor(request),
+            action="memory.retire",
+            target=retired.canonical_uri,
+            request_id=get_request_id(),
+            remote_addr=(request.client.host if request.client else None),
+        )
+        return {
+            "source_uri": retired.canonical_uri,
+            "memory_id": str(retired.id),
+            "status": retired.status,
+        }
+    fs = state.fs
+    if fs is None:
+        raise HTTPException(status_code=503, detail="legacy filesystem store is unavailable")
+    if not fs.exists(source_uri):
         raise HTTPException(status_code=404, detail="memory not found")
-    raw = state.fs.read(source_uri)
+    raw = fs.read(source_uri)
     mf = frontmatter.parse(raw)
     mf.frontmatter["status"] = "HISTORICAL"
-    state.fs.write_atomic(source_uri, mf.serialize())
+    fs.write_atomic(source_uri, mf.serialize())
     try:
         state.neo4j.run_template(
             "MATCH (n:Node {tenant_id: $tenant_id, source_uri: $uri}) SET n.status = 'HISTORICAL'",
@@ -194,6 +325,22 @@ def history(source_uri: str) -> dict[str, Any]:
         source_uri = f"mem://{source_uri.lstrip('/')}"
     state = get_state()
     tenant_id = current_tenant_id()
+    if state.cfg.canonical_memory.enabled:
+        repository = _require_canonical_repository(state)
+        node = repository.resolve_memory_ref(
+            source_uri,
+            tenant_id=tenant_id,
+            include_historical=True,
+        )
+        if node is None:
+            _raise_missing_reference(state, source_uri)
+        assert node is not None
+        result = repository.get_history(node.id, tenant_id=tenant_id)
+        return {
+            "source_uri": node.canonical_uri,
+            "memory_id": str(node.id),
+            "history": _jsonable(result),
+        }
     try:
         rows = state.neo4j.run_template(
             "MATCH (latest:Node {tenant_id: $tenant_id, source_uri: $uri}) "
@@ -216,13 +363,23 @@ def history(source_uri: str) -> dict[str, Any]:
 # ----------------------------------------------------------------------
 
 
+def _require_canonical_repository(state: Any):
+    repository = state.memory_repository
+    if repository is None:
+        raise HTTPException(status_code=503, detail="canonical memory repository is unavailable")
+    return repository
+
+
 def _walk_fs(state, prefix: str, limit: int, cursor: str | None) -> list[dict[str, Any]]:
     """Filesystem fallback when Neo4j is unavailable (e.g. early boot)."""
     from engram import uri as uri_mod
 
+    fs = state.fs
+    if fs is None:
+        return []
     try:
-        tenant_root = state.fs.tenant_scope_path()
-        start_path = tenant_root if prefix == "mem://" else state.fs.path_for(prefix)
+        tenant_root = fs.tenant_scope_path()
+        start_path = tenant_root if prefix == "mem://" else fs.path_for(prefix)
     except Exception:
         return []
     if not start_path.exists():
@@ -247,3 +404,29 @@ def _walk_fs(state, prefix: str, limit: int, cursor: str | None) -> list[dict[st
         if len(items) >= limit:
             break
     return items
+
+
+def _raise_missing_reference(state: Any, reference: str) -> None:
+    status_code = (
+        state.cfg.canonical_memory.legacy_uri_status_code if is_legacy_file_uri(reference) else 404
+    )
+    detail = (
+        "legacy filesystem memory references are retired"
+        if status_code == 410
+        else "memory not found"
+    )
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
+def _jsonable(value: Any) -> Any:
+    if value is None:
+        return None
+    if is_dataclass(value):
+        return _jsonable(asdict(cast(Any, value)))
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, (UUID, datetime, date)):
+        return value.isoformat() if not isinstance(value, UUID) else str(value)
+    return value

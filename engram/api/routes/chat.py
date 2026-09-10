@@ -241,6 +241,10 @@ def chat_completions(
             answer=result.answer,
             session_id=session.session_id,
             retrieval_metadata=result.retrieval_metadata.to_dict(),
+            answerability=result.answerability,
+            sources=[item.model_dump(mode="json") for item in result.verified_evidence],
+            conflicts=list(result.retrieval_metadata.conflicts),
+            verification_rejections=list(result.retrieval_metadata.missing_evidence),
             finish_reason="stop",
         )
 

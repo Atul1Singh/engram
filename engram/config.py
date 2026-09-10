@@ -50,7 +50,6 @@ _OPENAI_COMPAT_PROVIDERS = (
     "openai",
     "openai_compat",
     "ollama",
-    "ollama_cloud",
     "groq",
     "gemini",
     "openrouter",
@@ -67,19 +66,18 @@ class CoreModelConfig(BaseModel):
         "openai_compat",
         "openai_responses",
         "ollama",
-        "ollama_cloud",
         "groq",
         "gemini",
         "openrouter",
         "together",
         "deepseek",
-    ] = "ollama_cloud"
-    model_path: str = "kimi-k2.7-code:cloud"
+    ] = "openai_responses"
+    model_path: str = "muse-spark-1.3-contributor"
     api_base: str | None = None
     api_key: str | None = None
-    temperature: float = 0.1
+    temperature: float = 1.0
     max_tokens: int = 2048
-    timeout_seconds: int = 30
+    timeout_seconds: int = 60
 
 
 class FrontierLlmConfig(BaseModel):
@@ -88,27 +86,41 @@ class FrontierLlmConfig(BaseModel):
         "openai_compat",
         "openai_responses",
         "ollama",
-        "ollama_cloud",
         "groq",
         "gemini",
         "openrouter",
         "together",
         "deepseek",
-    ] = "ollama_cloud"
-    model_path: str = "kimi-k2.7-code:cloud"
+    ] = "openai_responses"
+    model_path: str = "muse-spark-1.3-contributor"
     api_base: str | None = None
     api_key: str | None = None
-    temperature: float = 0.3
+    temperature: float = 1.0
     max_tokens: int = 4096
-    # Used only by Responses-API providers that expose explicit reasoning
-    # controls.  Leaving this unset preserves each provider's default.
-    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+    # Muse Spark's low reasoning effort leaves enough output budget for JSON.
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = "low"
 
 
 class FilesystemConfig(BaseModel):
     data_dir: str = "./data/mem"
     create_dirs: bool = True
     tree_display_max_tokens: int = 2048
+
+
+class CanonicalMemoryConfig(BaseModel):
+    """PostgreSQL-canonical V2 runtime controls.
+
+    The compatibility switch exists only to let the legacy test/development
+    pipeline coexist during the migration. Production configuration enables
+    V2 and requires Temporal; filesystem reads and writes are then forbidden
+    for memory correctness.
+    """
+
+    enabled: bool = False
+    require_temporal: bool = True
+    allow_filesystem_runtime: bool = True
+    legacy_uri_status_code: int = Field(default=410, ge=400, le=499)
+    artifact_retention_hours: int = Field(default=24, ge=1, le=720)
 
 
 class KnowledgeGraphConfig(BaseModel):
@@ -151,12 +163,41 @@ class TemporalConfig(BaseModel):
     address: str = "temporal:7233"
     namespace: str = "engram-prod"
     ingest_task_queue: str = "engram-ingest"
+    code_ingest_task_queue: str = "engram-code-ingest"
+    projection_task_queue: str = "engram-projection"
     consolidation_task_queue: str = "engram-consolidation"
     maintenance_task_queue: str = "engram-maintenance"
     worker_concurrency: int = Field(default=4, ge=1, le=64)
     maintenance_worker_concurrency: int = Field(default=1, ge=1, le=8)
     dispatch_interval_seconds: float = Field(default=1.0, gt=0, le=60)
     history_retention_days: int = Field(default=14, ge=1, le=90)
+
+    @field_validator(
+        "ingest_task_queue",
+        "code_ingest_task_queue",
+        "projection_task_queue",
+        "consolidation_task_queue",
+        "maintenance_task_queue",
+    )
+    @classmethod
+    def _task_queue_is_not_blank(cls, value: str) -> str:
+        queue = value.strip()
+        if not queue:
+            raise ValueError("Temporal task queue names must not be blank")
+        return queue
+
+    @model_validator(mode="after")
+    def _task_queues_are_distinct(self):
+        queues = (
+            self.ingest_task_queue,
+            self.code_ingest_task_queue,
+            self.projection_task_queue,
+            self.consolidation_task_queue,
+            self.maintenance_task_queue,
+        )
+        if len(queues) != len(set(queues)):
+            raise ValueError("Temporal task queue names must be pairwise distinct")
+        return self
 
 
 class ConsolidationConfig(BaseModel):
@@ -204,6 +245,7 @@ class EngramConfig(BaseModel):
     core_model: CoreModelConfig = Field(default_factory=CoreModelConfig)
     frontier_llm: FrontierLlmConfig = Field(default_factory=FrontierLlmConfig)
     filesystem: FilesystemConfig = Field(default_factory=FilesystemConfig)
+    canonical_memory: CanonicalMemoryConfig = Field(default_factory=CanonicalMemoryConfig)
     knowledge_graph: KnowledgeGraphConfig = Field(default_factory=KnowledgeGraphConfig)
     event_ledger: EventLedgerConfig = Field(default_factory=EventLedgerConfig)
     temporal: TemporalConfig = Field(default_factory=TemporalConfig)
@@ -219,6 +261,18 @@ class EngramConfig(BaseModel):
         if not v.api_key:
             raise ValueError("api.api_key is required (set ENGRAM_API_KEY)")
         return v
+
+    @model_validator(mode="after")
+    def _canonical_runtime_is_durable(self):
+        if self.canonical_memory.enabled:
+            if self.canonical_memory.require_temporal and not self.temporal.enabled:
+                raise ValueError("canonical_memory.enabled requires temporal.enabled")
+            if self.canonical_memory.allow_filesystem_runtime:
+                raise ValueError(
+                    "canonical_memory.enabled requires "
+                    "canonical_memory.allow_filesystem_runtime=false"
+                )
+        return self
 
 
 _PLACEHOLDER_TOKENS = (

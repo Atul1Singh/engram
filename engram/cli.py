@@ -27,23 +27,25 @@ def cmd_init(_args: argparse.Namespace) -> int:
     print("Ensuring Neo4j indexes…")
     state.neo4j.ensure_indexes()
     print("Control plane: PostgreSQL")
-    print(f"Filesystem: {state.fs.data_dir}")
+    if state.cfg.canonical_memory.enabled:
+        print("Canonical memory: PostgreSQL (runtime filesystem disabled)")
+    else:
+        assert state.fs is not None
+        print(f"Filesystem: {state.fs.data_dir}")
     print("init OK")
     return 0
 
 
 def cmd_health(_args: argparse.Namespace) -> int:
     state = get_state()
-    print(
-        json.dumps(
-            {
-                "neo4j": state.neo4j.ping(),
-                "redis": state.session_cache.ping(),
-                "filesystem": state.fs.data_dir.exists(),
-            },
-            indent=2,
-        )
-    )
+    health = {
+        "postgres": state.control_plane.get_conn().execute("SELECT 1").fetchone() is not None,
+        "neo4j_projection": state.neo4j.ping(),
+        "redis_cache": state.session_cache.ping(),
+    }
+    if not state.cfg.canonical_memory.enabled:
+        health["filesystem"] = bool(state.fs and state.fs.data_dir.exists())
+    print(json.dumps(health, indent=2))
     return 0
 
 
@@ -261,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("init", help="Verify PostgreSQL and create Neo4j indexes")
     sub.add_parser("health", help="Print component readiness")
     sub.add_parser("smoke", help="Run an end-to-end ingest + query test")
-    sub.add_parser("rebuild-kg", help="Rebuild Neo4j from the filesystem (§2.3)")
+    sub.add_parser("rebuild-kg", help="Rebuild Neo4j from canonical PostgreSQL")
     sub.add_parser("decay", help="Run the daily decay pass (§10.3)")
     sub.add_parser("migrate", help="Apply PostgreSQL control-plane Alembic migrations")
     sub.add_parser("postgres-migrate", help="Alias for the PostgreSQL migration command")

@@ -103,6 +103,7 @@ def end_session(session_id: str) -> dict[str, Any]:
         fs=state.fs,
         neo4j=state.neo4j,
         embed=state.embed,
+        memory_repository=(state.memory_repository if state.cfg.canonical_memory.enabled else None),
         tenant_id=current_tenant_id(),
     )
     mgr.delete(session_id)

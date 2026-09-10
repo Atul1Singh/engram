@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from uuid import UUID
 
 from slugify import slugify
 
 MEM_SCHEME = "mem://"
+CANONICAL_MEMORY_PREFIX = "mem://memory/"
 _URI_RE = re.compile(r"^mem://([a-zA-Z0-9][a-zA-Z0-9_\-./]*)/?$")
 
 
@@ -31,6 +33,35 @@ def normalize_uri(uri: str) -> str:
     if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_\-./]*$", body):
         raise UriError(f"invalid characters in URI: {uri!r}")
     return f"{MEM_SCHEME}{body}"
+
+
+def canonical_memory_uri(memory_id: str | UUID) -> str:
+    """Return the storage-independent V2 URI for a canonical memory UUID."""
+
+    try:
+        canonical_id = UUID(str(memory_id))
+    except (TypeError, ValueError, AttributeError) as err:
+        raise UriError(f"invalid canonical memory UUID: {memory_id!r}") from err
+    return f"{CANONICAL_MEMORY_PREFIX}{canonical_id}"
+
+
+def canonical_memory_id(uri: str) -> UUID:
+    """Parse a V2 canonical URI without interpreting it as a file path."""
+
+    normalized = normalize_uri(uri)
+    if not normalized.startswith(CANONICAL_MEMORY_PREFIX):
+        raise UriError(f"not a canonical memory URI: {uri!r}")
+    return UUID(normalized.removeprefix(CANONICAL_MEMORY_PREFIX))
+
+
+def is_legacy_file_uri(uri: str) -> bool:
+    """Identify retired filesystem-shaped references used by V1."""
+
+    try:
+        normalized = normalize_uri(uri)
+    except UriError:
+        return False
+    return normalized.casefold().endswith(".md")
 
 
 def uri_to_path(uri: str, data_dir: str | Path) -> Path:

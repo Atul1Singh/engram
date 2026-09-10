@@ -21,7 +21,6 @@ REQUIRED = (
     "ENGRAM_DATABASE_URL",
     "ENGRAM_IMAGE_TAG",
 )
-MODEL_PROVIDER_KEYS = ("OPENCODE_GO_API_KEY", "OLLAMA_API_KEY")
 PLACEHOLDERS = ("replace_me", "change-me", "your-", "<")
 MIN_SECRET_LENGTH = 16
 
@@ -96,14 +95,11 @@ def main(argv: list[str] | None = None) -> int:
     database_passwords.discard("")
     if len(database_passwords) < 3:
         errors.append("PostgreSQL, Engram, and Temporal passwords must be distinct")
-    if not any(
-        value and not any(token in value.lower() for token in PLACEHOLDERS)
-        for name in MODEL_PROVIDER_KEYS
-        if (value := values.get(name, ""))
+    model_api_key = values.get("OPENCODE_GO_API_KEY", "")
+    if not model_api_key or any(
+        token in model_api_key.lower() for token in PLACEHOLDERS
     ):
-        errors.append(
-            "missing model-provider credential: set OPENCODE_GO_API_KEY or OLLAMA_API_KEY"
-        )
+        errors.append("missing or placeholder value for OPENCODE_GO_API_KEY")
     if shutil.disk_usage(".").free < 40 * 1024**3:
         errors.append("less than 40 GiB free disk space")
     try:

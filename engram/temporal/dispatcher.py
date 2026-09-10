@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import timedelta
 from typing import Any
 
@@ -24,9 +25,12 @@ from temporalio.common import WorkflowIDConflictPolicy, WorkflowIDReusePolicy
 from engram.config import EngramConfig, get_config
 from engram.storage.postgres import PostgresStore
 from engram.temporal.workflows import (
+    CanonicalIngestWorkflow,
+    CodeIngestWorkflow,
     ConsolidationWorkflow,
     DecayWorkflow,
     IngestWorkflow,
+    ProjectionWorkflow,
     ReconciliationWorkflow,
     StaleOverviewWorkflow,
 )
@@ -115,6 +119,8 @@ async def ensure_maintenance_schedules(client: Client, cfg: EngramConfig) -> Non
 
 _WORKFLOWS: dict[str, Any] = {
     "INGEST": IngestWorkflow,
+    "CODE_INGEST": CodeIngestWorkflow,
+    "PROJECTION": ProjectionWorkflow,
     "CONSOLIDATION": ConsolidationWorkflow,
 }
 
@@ -123,12 +129,17 @@ async def run() -> None:
     cfg = get_config()
     if not cfg.temporal.enabled:
         raise RuntimeError("Temporal dispatcher requires temporal.enabled")
-    if not cfg.event_ledger.dsn:
-        raise RuntimeError("Temporal dispatcher requires event_ledger.dsn")
+    dsn = os.environ.get("ENGRAM_DISPATCHER_DATABASE_URL") or cfg.event_ledger.dsn
+    if not dsn:
+        raise RuntimeError(
+            "Temporal dispatcher requires ENGRAM_DISPATCHER_DATABASE_URL or event_ledger.dsn"
+        )
     store = PostgresStore(
-        cfg.event_ledger.dsn,
+        dsn,
         initialize_schema=False,
         ingest_task_queue=cfg.temporal.ingest_task_queue,
+        code_ingest_task_queue=cfg.temporal.code_ingest_task_queue,
+        projection_task_queue=cfg.temporal.projection_task_queue,
         consolidation_task_queue=cfg.temporal.consolidation_task_queue,
     )
     try:
@@ -146,29 +157,53 @@ async def run() -> None:
                 continue
             for dispatch in dispatches:
                 workflow = _WORKFLOWS.get(str(dispatch["workflow_type"]))
+                if workflow is IngestWorkflow and cfg.canonical_memory.enabled:
+                    # Keep the durable outbox workflow type as INGEST for
+                    # compatibility, while canonical deployments route the
+                    # event to the bounded PostgreSQL-only workflow.
+                    workflow = CanonicalIngestWorkflow
                 if workflow is None:
                     error = f"unsupported workflow type: {dispatch['workflow_type']}"
                     log.error(error, extra={"dispatch_id": dispatch["dispatch_id"]})
-                    store.mark_dispatch_failed(dispatch["dispatch_id"], error)
+                    store.mark_dispatch_failed(
+                        dispatch["dispatch_id"],
+                        error,
+                        claim_token=str(dispatch["claim_token"]),
+                    )
                     continue
                 try:
+                    workflow_args = (
+                        [dispatch["aggregate_id"], dispatch["tenant_id"]]
+                        if workflow is CanonicalIngestWorkflow
+                        else [
+                            dispatch["dispatch_id"]
+                            if str(dispatch["workflow_type"]) == "PROJECTION"
+                            else dispatch["aggregate_id"]
+                        ]
+                    )
                     handle: Any = await client.start_workflow(
                         workflow,
-                        dispatch["aggregate_id"],
+                        args=workflow_args,
                         id=dispatch["workflow_id"],
                         task_queue=dispatch["task_queue"],
                         id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
                         id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
                     )
                     store.mark_dispatch_started(
-                        dispatch["dispatch_id"], handle.first_execution_run_id
+                        dispatch["dispatch_id"],
+                        handle.first_execution_run_id,
+                        claim_token=str(dispatch["claim_token"]),
                     )
                 except Exception as err:
                     log.exception(
                         "temporal dispatch failed",
                         extra={"dispatch_id": dispatch["dispatch_id"]},
                     )
-                    store.release_dispatch(dispatch["dispatch_id"], str(err))
+                    store.release_dispatch(
+                        dispatch["dispatch_id"],
+                        str(err),
+                        claim_token=str(dispatch["claim_token"]),
+                    )
             await asyncio.sleep(cfg.temporal.dispatch_interval_seconds)
     finally:
         store.close()

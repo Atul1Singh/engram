@@ -6,6 +6,7 @@ session state to the SessionCache (Redis in prod, memory in dev).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -19,6 +20,7 @@ from engram.models.embeddings import EmbeddingService
 from engram.models.request_context import model_request_session
 from engram.storage.filesystem import FilesystemStore
 from engram.storage.memory_kg import InMemoryKnowledgeGraph
+from engram.storage.memory_repository import MemoryRepository, _BoundTransactionStore
 from engram.storage.neo4j_store import Neo4jStore
 from engram.storage.postgres import PostgresStore
 from engram.storage.redis_cache import SessionCache
@@ -213,14 +215,16 @@ def commit_session(
     fs: FilesystemStore | None = None,
     neo4j: Neo4jStore | InMemoryKnowledgeGraph | None = None,
     embed: EmbeddingService | None = None,
+    memory_repository: MemoryRepository | None = None,
     tenant_id: str | None = None,
 ) -> SessionState:
     """Commit a session and write its durable SESSION_SUMMARY node.
 
     The commit path is ledger-only for raw turns: it records deterministic
-    ingest events and lets the durable worker process them. The summary node
-    is a direct session lifecycle artifact, so it is written atomically to the
-    filesystem and indexed in the KG before the cache entry is removed.
+    ingest events and lets the durable worker process them. In V2 the summary
+    is committed to PostgreSQL before the cache entry may be removed; Neo4j is
+    updated later by the projection workflow. The filesystem branch exists
+    only for legacy development/test configurations.
     """
     tid = tenant_id or current_tenant_id() or DEFAULT_TENANT_ID
     state.status = "COMMITTING"
@@ -235,19 +239,79 @@ def commit_session(
     state.key_facts = list(dict.fromkeys([*state.key_facts, *key_facts]))
     state.key_entities = list(dict.fromkeys([*state.key_entities, *key_entities]))
 
-    if fs is not None and neo4j is not None and embed is not None:
+    durable_summary = state.compacted or summary or state.render(max_turns=50)
+    if memory_repository is not None:
+        _commit_canonical_session_summary(
+            repository=memory_repository,
+            state=state,
+            summary=durable_summary,
+            tenant_id=tid,
+        )
+    elif fs is not None and neo4j is not None and embed is not None:
         _write_session_summary_node(
             state=state,
             fs=fs,
             neo4j=neo4j,
             embed=embed,
-            summary=state.compacted or summary or state.render(max_turns=50),
+            summary=durable_summary,
             tenant_id=tid,
         )
 
     state.status = "COMMITTED"
     manager._persist(state)
     return state
+
+
+def _commit_canonical_session_summary(
+    *,
+    repository: MemoryRepository,
+    state: SessionState,
+    summary: str,
+    tenant_id: str,
+) -> str:
+    """Commit one idempotent SESSION_SUMMARY and its projection outbox rows."""
+
+    mutation_key = f"session:{state.session_id}:summary"
+    body = summary.strip()
+    if state.key_facts:
+        body += "\n\nKey facts:\n" + "\n".join(f"- {fact}" for fact in state.key_facts)
+    with repository.transaction(tenant_id=tenant_id) as conn:
+        canonical = MemoryRepository(
+            _BoundTransactionStore(conn, projection_task_queue=repository.projection_task_queue),
+            default_tenant_id=tenant_id,
+        )
+        node = canonical.create_memory(
+            memory_type="SESSION_SUMMARY",
+            canonical_name=f"Session {state.session_id}",
+            metadata={
+                "source_session_id": state.session_id,
+                "key_entities": list(state.key_entities),
+            },
+            tenant_id=tenant_id,
+            mutation_key=mutation_key,
+            mutation_operation="COMMIT_SESSION_SUMMARY",
+        )
+        version = canonical.append_version(
+            node.id,
+            body=body,
+            abstract=summary.strip()[:500],
+            provenance={"extractor": "session_commit", "extractor_version": "v2"},
+            metadata={"source_session_id": state.session_id},
+            tenant_id=tenant_id,
+            mutation_key=f"{mutation_key}:version",
+        )
+        canonical.record_evidence(
+            memory_id=node.id,
+            source_session_id=state.session_id,
+            extractor="session_commit",
+            extractor_version="v2",
+            confidence=0.9,
+            source_text_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            metadata={"version_id": str(version.id)},
+            idempotency_key=f"{mutation_key}:evidence",
+            tenant_id=tenant_id,
+        )
+    return node.canonical_uri
 
 
 def _summarize_for_commit(

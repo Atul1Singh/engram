@@ -56,7 +56,7 @@ def status() -> StatusResponse:
 def trigger(req: TriggerRequest) -> dict[str, Any]:
     state = get_state()
     tenant_id = current_tenant_id()
-    allowed = {
+    legacy_allowed = {
         "CONSOLIDATE_OVERVIEW",
         "REGENERATE_MANIFEST",
         "PROPAGATE_OVERVIEW",
@@ -66,6 +66,11 @@ def trigger(req: TriggerRequest) -> dict[str, Any]:
         "INTEGRATE",
         "UNMERGE",
     }
+    allowed = (
+        {"CONSOLIDATE_OVERVIEW", "UNMERGE_CANONICAL"}
+        if state.cfg.canonical_memory.enabled
+        else legacy_allowed
+    )
     if req.task_type not in allowed:
         raise HTTPException(status_code=400, detail=f"unknown task_type: {req.task_type}")
     task_id = state.control_plane.enqueue_task(

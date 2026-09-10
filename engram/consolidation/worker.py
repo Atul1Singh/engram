@@ -18,6 +18,7 @@ from engram.consolidation import tasks as handlers
 from engram.models.core import CoreModelProvider
 from engram.models.embeddings import EmbeddingService
 from engram.storage.filesystem import FilesystemStore
+from engram.storage.memory_repository import MemoryRepository
 from engram.storage.postgres import PostgresStore
 
 log = logging.getLogger(__name__)
@@ -31,11 +32,12 @@ class UnknownConsolidationTaskTypeError(ValueError):
 class ConsolidationContext:
     cfg: EngramConfig
     control_plane: PostgresStore
-    fs: FilesystemStore
+    fs: FilesystemStore | None
     neo4j: Any
     core: CoreModelProvider
     embed: EmbeddingService
     overview_cache: object | None = None
+    memory_repository: MemoryRepository | None = None
 
 
 def _next_task(control_plane: PostgresStore) -> dict | None:
@@ -85,6 +87,36 @@ def process_one(ctx: ConsolidationContext) -> bool:
 def _dispatch(ctx: ConsolidationContext, task: dict) -> None:
     t = task["task_type"]
     node_id = task["node_id"]
+    if ctx.cfg.canonical_memory.enabled:
+        from engram.consolidation.canonical import consolidate_overview, unmerge_entity
+
+        if ctx.memory_repository is None:
+            raise RuntimeError("canonical consolidation requires MemoryRepository")
+        tenant_id = str(task.get("tenant_id") or "_default")
+        if t == "CONSOLIDATE_OVERVIEW":
+            consolidate_overview(
+                node_id=node_id,
+                repository=ctx.memory_repository,
+                core=ctx.core,
+                cfg=ctx.cfg.consolidation,
+                tenant_id=tenant_id,
+                overview_cache=ctx.overview_cache,
+            )
+            return
+        if t == "UNMERGE_CANONICAL":
+            unmerge_entity(
+                node_id=node_id,
+                task_id=str(task["task_id"]),
+                repository=ctx.memory_repository,
+                core=ctx.core,
+                tenant_id=tenant_id,
+            )
+            return
+        raise UnknownConsolidationTaskTypeError(
+            f"legacy consolidation task {t} is disabled in canonical-memory mode"
+        )
+    if ctx.fs is None:
+        raise RuntimeError("legacy consolidation requires FilesystemStore")
     if t == "REGENERATE_MANIFEST":
         handlers.handle_regenerate_manifest(node_id=node_id, fs=ctx.fs, cfg=ctx.cfg.consolidation)
     elif t == "CONSOLIDATE_OVERVIEW":
