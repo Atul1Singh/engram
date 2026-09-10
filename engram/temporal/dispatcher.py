@@ -129,11 +129,9 @@ async def run() -> None:
     cfg = get_config()
     if not cfg.temporal.enabled:
         raise RuntimeError("Temporal dispatcher requires temporal.enabled")
-    dsn = os.environ.get("ENGRAM_DISPATCHER_DATABASE_URL") or cfg.event_ledger.dsn
+    dsn = os.environ.get("ENGRAM_DATABASE_URL") or cfg.event_ledger.dsn
     if not dsn:
-        raise RuntimeError(
-            "Temporal dispatcher requires ENGRAM_DISPATCHER_DATABASE_URL or event_ledger.dsn"
-        )
+        raise RuntimeError("Temporal dispatcher requires ENGRAM_DATABASE_URL or event_ledger.dsn")
     store = PostgresStore(
         dsn,
         initialize_schema=False,

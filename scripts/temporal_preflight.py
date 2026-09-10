@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 REQUIRED = (
     "ENGRAM_API_KEY",
@@ -17,7 +17,6 @@ REQUIRED = (
     "NEO4J_ADMIN_PASSWORD",
     "POSTGRES_PASSWORD",
     "ENGRAM_DB_PASSWORD",
-    "TEMPORAL_DB_PASSWORD",
     "ENGRAM_DATABASE_URL",
     "ENGRAM_IMAGE_TAG",
 )
@@ -73,7 +72,6 @@ def main(argv: list[str] | None = None) -> int:
         "ENGRAM_SECRET_KEY",
         "POSTGRES_PASSWORD",
         "ENGRAM_DB_PASSWORD",
-        "TEMPORAL_DB_PASSWORD",
     ):
         value = values.get(name, "")
         if value and len(value) < MIN_SECRET_LENGTH:
@@ -84,17 +82,16 @@ def main(argv: list[str] | None = None) -> int:
             "ENGRAM_DATABASE_URL must be a PostgreSQL URL with username, "
             "password, host, and database"
         )
+    elif database_url:
+        parsed_url = urlparse(database_url)
+        if unquote(parsed_url.password or "") != values.get("ENGRAM_DB_PASSWORD", ""):
+            errors.append(
+                "ENGRAM_DATABASE_URL password must match ENGRAM_DB_PASSWORD"
+            )
     if values.get("ENGRAM_IMAGE_TAG", "").lower() == "latest":
         errors.append("ENGRAM_IMAGE_TAG must be an immutable release tag, not 'latest'")
-    database_passwords = {
-        values.get("POSTGRES_PASSWORD"),
-        values.get("ENGRAM_DB_PASSWORD"),
-        values.get("TEMPORAL_DB_PASSWORD"),
-    }
-    database_passwords.discard(None)
-    database_passwords.discard("")
-    if len(database_passwords) < 3:
-        errors.append("PostgreSQL, Engram, and Temporal passwords must be distinct")
+    if values.get("POSTGRES_PASSWORD") == values.get("ENGRAM_DB_PASSWORD"):
+        errors.append("POSTGRES_PASSWORD must differ from ENGRAM_DB_PASSWORD")
     model_api_key = values.get("OPENCODE_GO_API_KEY", "")
     if not model_api_key or any(
         token in model_api_key.lower() for token in PLACEHOLDERS
