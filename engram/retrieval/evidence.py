@@ -301,6 +301,10 @@ _QUERY_STOP_WORDS = {
     "my",
     "of",
     "please",
+    # Broad domain words are not a sufficient lexical bridge for semantic
+    # verification.  Requiring a specific term prevents an unrelated
+    # Project/record from being treated as evidence for another project.
+    "project",
     "tell",
     "the",
     "this",
