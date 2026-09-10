@@ -2538,7 +2538,11 @@ class MemoryRepository:
                 mutation, created = self._begin_mutation_in_tx(
                     conn,
                     tenant_id=tenant,
-                    mutation_key=mutation_key,
+                    # A mutation key is the caller's idempotency identity.
+                    # Prefer it over the provenance event when both are
+                    # supplied; code-graph ingestion emits one mutation key
+                    # per edge, while all edges share one source event.
+                    source_event_id=mutation_key,
                     operation="ADD_CLAIM",
                     event_id=source_event_id,
                     payload={
@@ -3704,7 +3708,7 @@ class MemoryRepository:
                 origin_event_id=event_id,
                 tenant_id=tenant,
                 mutation_key=mutation_key,
-                metadata={"source": "code-upload"},
+                metadata={"source": "code-upload", "project_uri": project_uri},
             )
         if project_uri != project.canonical_uri:
             self.add_uri_alias(

@@ -585,8 +585,11 @@ class Neo4jStore:
         tid = tenant_id or current_tenant_id()
         cypher = (
             "MATCH (n:Node {tenant_id: $tenant_id, node_type: 'PROJECT'}) "
-            "WHERE n.project_uri = n.source_uri "
-            "RETURN n.source_uri AS source_uri, coalesce(n.display_name, n.source_uri) AS name, "
+            "OPTIONAL MATCH (n)-[:CONTAINS]->(child:Node) "
+            "WITH n, n.project_uri AS own_project_uri, collect(child.project_uri) AS child_uris "
+            "WITH n, coalesce(own_project_uri, child_uris[0]) AS project_uri "
+            "WHERE project_uri IS NOT NULL "
+            "RETURN project_uri AS source_uri, coalesce(n.display_name, project_uri) AS name, "
             "n.l0_abstract AS l0_abstract, n.created_at AS created_at "
             "ORDER BY name"
         )
@@ -605,9 +608,14 @@ class Neo4jStore:
         depth = max(0, min(int(depth), 6))
         limit = max(1, min(int(limit), 500))
         cypher = (
-            f"MATCH p=(root:Node {{tenant_id: $tenant_id, source_uri: $project_uri}})"
-            f"-[:CONTAINS|DEFINES*0..{depth}]->(n:Node) "
-            "WHERE n.tenant_id = $tenant_id AND n.project_uri = $project_uri "
+            "MATCH (root:Node {tenant_id: $tenant_id, node_type: 'PROJECT'}) "
+            "OPTIONAL MATCH (root)-[:CONTAINS]->(project_child:Node) "
+            "WITH root, project_child "
+            "WHERE root.project_uri = $project_uri "
+            "OR project_child.project_uri = $project_uri "
+            f"MATCH p=(root)-[:CONTAINS|DEFINES*0..{depth}]->(n:Node) "
+            "WHERE n.tenant_id = $tenant_id "
+            "AND (n.node_type = 'PROJECT' OR n.project_uri = $project_uri) "
             "WITH collect(DISTINCT n)[0..$limit] AS nodes "
             "UNWIND nodes AS n WITH collect(DISTINCT n) AS nodes "
             "OPTIONAL MATCH (a)-[r:CONTAINS|DEFINES]->(b) "

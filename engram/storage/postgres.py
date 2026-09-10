@@ -222,7 +222,11 @@ class PostgresStore(ControlPlaneQueries):
                 (event_id, pair_id, tenant_id, session_id, source, event_type, json.dumps(payload)),
             ).fetchone()
             if row:
-                self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=1)
+                # CODE_INGEST uploads create their own dispatch keyed by the
+                # durable bulk job. They must not also enter conversation
+                # ingestion through this generic event helper.
+                if str(event_type).upper() == "INGEST":
+                    self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=1)
                 return event_id, True
             existing = conn.execute(
                 "SELECT event_id FROM events WHERE tenant_id = ? AND pair_id = ?",
@@ -687,7 +691,8 @@ class PostgresStore(ControlPlaneQueries):
         with self.transaction() as conn:
             events = conn.execute(
                 "SELECT e.event_id, e.tenant_id FROM events e "
-                "WHERE e.status IN ('RECEIVED', 'PROCESSING', 'GATED_STORE', 'INDEXED') "
+                "WHERE e.event_type = 'INGEST' "
+                "AND e.status IN ('RECEIVED', 'PROCESSING', 'GATED_STORE', 'INDEXED') "
                 "AND NOT EXISTS (SELECT 1 FROM workflow_dispatches d "
                 "WHERE d.workflow_type = 'INGEST' AND d.aggregate_id = e.event_id "
                 "AND d.status IN ('PENDING', 'DISPATCHING', 'STARTED')) "
@@ -740,7 +745,8 @@ class PostgresStore(ControlPlaneQueries):
             )
             events = conn.execute(
                 "SELECT event_id, tenant_id FROM events "
-                "WHERE status IN ('RECEIVED', 'GATED_STORE', 'INDEXED')"
+                "WHERE event_type = 'INGEST' "
+                "AND status IN ('RECEIVED', 'GATED_STORE', 'INDEXED')"
             ).fetchall()
             for event in events:
                 if self._enqueue_dispatch_in_tx(
