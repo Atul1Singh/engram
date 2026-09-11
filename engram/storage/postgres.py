@@ -212,14 +212,32 @@ class PostgresStore(ControlPlaneQueries):
         event_type: str,
         payload: dict[str, Any],
         tenant_id: str = DEFAULT_TENANT_ID,
+        initial_status: str = "RECEIVED",
     ) -> tuple[str, bool]:
         event_id = f"evt-{uuid.uuid4().hex[:12]}"
+        normalized_status = str(initial_status).upper()
+        if normalized_status not in {"RECEIVED", "COMPLETE"}:
+            raise ValueError(f"unsupported initial event status: {initial_status!r}")
+        processed_at = (
+            datetime.now(timezone.utc) if normalized_status == "COMPLETE" else None
+        )
         with self.transaction() as conn:
             row = conn.execute(
                 "INSERT INTO events (event_id, pair_id, tenant_id, session_id, source, "
-                "event_type, payload) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "event_type, payload, status, processed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (tenant_id, pair_id) DO NOTHING RETURNING event_id",
-                (event_id, pair_id, tenant_id, session_id, source, event_type, json.dumps(payload)),
+                (
+                    event_id,
+                    pair_id,
+                    tenant_id,
+                    session_id,
+                    source,
+                    event_type,
+                    json.dumps(payload),
+                    normalized_status,
+                    processed_at,
+                ),
             ).fetchone()
             if row:
                 # CODE_INGEST uploads create their own dispatch keyed by the
@@ -687,7 +705,7 @@ class PostgresStore(ControlPlaneQueries):
         dispatch. This repair pass only addresses control-plane rows for which
         no PENDING, DISPATCHING, or STARTED dispatch exists.
         """
-        counts = {"ingest": 0, "consolidation": 0}
+        counts = {"ingest": 0, "consolidation": 0, "projection": 0}
         with self.transaction() as conn:
             events = conn.execute(
                 "SELECT e.event_id, e.tenant_id FROM events e "
@@ -732,6 +750,48 @@ class PostgresStore(ControlPlaneQueries):
                     generation=generation,
                 ):
                     counts["consolidation"] += 1
+
+            # Projection dependencies and Neo4j deadlocks are transient. A
+            # workflow can still exhaust its bounded activity retry budget
+            # during a large ingest burst, so reconciliation creates a new
+            # generation after the failed execution has closed. The stable
+            # projection workflow ID is safe to reuse after a failed run.
+            projections = conn.execute(
+                "SELECT d.* FROM workflow_dispatches d "
+                "WHERE d.workflow_type = 'PROJECTION' AND d.status = 'DEAD' "
+                "AND d.failure_class = 'PROJECTION_TRANSIENT' "
+                "AND d.updated_at < CURRENT_TIMESTAMP - INTERVAL '10 seconds' "
+                "AND d.generation = (SELECT MAX(newer.generation) "
+                "FROM workflow_dispatches newer "
+                "WHERE newer.workflow_type = d.workflow_type "
+                "AND newer.aggregate_id = d.aggregate_id) "
+                "ORDER BY d.updated_at LIMIT ? FOR UPDATE SKIP LOCKED",
+                (limit,),
+            ).fetchall()
+            for projection in projections:
+                raw_payload = projection.get("payload") or {}
+                if isinstance(raw_payload, str):
+                    try:
+                        raw_payload = json.loads(raw_payload)
+                    except json.JSONDecodeError:
+                        raw_payload = {}
+                payload = raw_payload if isinstance(raw_payload, dict) else {}
+                generation = self._next_dispatch_generation_in_tx(
+                    conn,
+                    "PROJECTION",
+                    str(projection["aggregate_id"]),
+                )
+                if self._enqueue_dispatch_in_tx(
+                    conn,
+                    "PROJECTION",
+                    str(projection["aggregate_id"]),
+                    str(projection["tenant_id"]),
+                    generation=generation,
+                    task_queue=str(projection["task_queue"]),
+                    payload=payload,
+                    aggregate_revision=projection.get("aggregate_revision"),
+                ):
+                    counts["projection"] += 1
         return counts
 
     def rebuild_dispatches(self) -> dict[str, int]:

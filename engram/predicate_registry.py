@@ -193,6 +193,10 @@ _DEFAULT_POLICY = PredicatePolicy(
 )
 
 _COMPOUND_OBJECT = re.compile(r"\s+(?:and|&)\s+", re.IGNORECASE)
+_NARRATIVE_COORDINATE = re.compile(
+    r"^(?:(?:story|conversation)\s+)?(?:event|turn|message|record|chapter)[ _-]*\d+$",
+    re.IGNORECASE,
+)
 
 
 def normalize_predicate(raw_predicate: str) -> PredicatePolicy:
@@ -238,6 +242,13 @@ def normalize_extracted_triplets(
 
     normalized_triplets: list[dict[str, Any]] = []
     for index, raw in enumerate(triplets):
+        subject = _first(raw, "subject", "subject_name", "subject_entity")
+        if _is_narrative_coordinate(subject):
+            # Sequence labels locate a fact inside source material; they are
+            # not durable domain entities. The EPISODE node already preserves
+            # this context, so persisting the triplet would create noisy nodes
+            # such as "story event 102" and "chapter 3" in the graph.
+            continue
         predicate = _first(raw, "predicate", "relation", "property")
         if predicate is None or not str(predicate).strip():
             raise ValueError(f"triplet {index} is missing predicate/relation")
@@ -286,6 +297,15 @@ def normalize_extracted_triplets(
                 raise ValueError(f"triplet {index} confidence must be between 0 and 1")
             normalized_triplets.append(candidate)
     return normalized_triplets
+
+
+def _is_narrative_coordinate(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        value = _first(value, "value", "name", "label", "text")
+    if value is None:
+        return False
+    normalized = " ".join(str(value).replace("_", " ").split())
+    return bool(_NARRATIVE_COORDINATE.fullmatch(normalized))
 
 
 def _first(value: Mapping[str, Any], *keys: str) -> Any:

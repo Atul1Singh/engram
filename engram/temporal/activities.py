@@ -25,6 +25,7 @@ from engram.decay import run_daily
 from engram.deps import get_state, make_ingest_context
 from engram.ingest.worker import _call_extract, _call_gate, _turn_pair, process_event
 from engram.models.core import CoreModelError
+from engram.models.request_context import model_request_session
 from engram.predicate_registry import normalize_extracted_triplets
 from engram.storage.memory_repository import MemoryRepositoryError
 from engram.storage.postgres import PostgresStore
@@ -410,11 +411,25 @@ def _complete_dispatch(control_plane: Any, dispatch_id: str | None, aggregate_id
         complete_aggregate("PROJECTION", aggregate_id)
 
 
-def _fail_dispatch(control_plane: Any, dispatch_id: str, error: str) -> None:
+def _fail_dispatch(
+    control_plane: Any,
+    dispatch_id: str,
+    error: str,
+    *,
+    failure_class: str = "WORKFLOW_TERMINAL",
+) -> None:
     # The dispatcher claim token is cleared once Temporal accepts the workflow,
     # so terminal workflow bookkeeping uses the non-lease-fenced transition.
     fail = getattr(control_plane, "mark_dispatch_dead", None)
-    if callable(fail) and fail(dispatch_id, error[:1000]):
+    if isinstance(control_plane, PostgresStore):
+        failed = fail(
+            dispatch_id,
+            error[:1000],
+            failure_class=failure_class,
+        )
+    else:
+        failed = callable(fail) and fail(dispatch_id, error[:1000])
+    if failed:
         return
     raise ApplicationError(
         f"projection dispatch not found or already terminal: {dispatch_id}",
@@ -516,74 +531,6 @@ def _memory_projection_properties(projection: Mapping[str, Any], state: Any) -> 
     return props
 
 
-def _sync_projection_relationships(
-    neo4j: Any,
-    projection: Mapping[str, Any],
-    *,
-    revision: int,
-    tenant_id: str,
-) -> None:
-    """Converge graph relationships to the hydrated canonical snapshot."""
-
-    claims = projection.get("claims")
-    if isinstance(claims, list):
-        for raw in claims:
-            if not isinstance(raw, Mapping):
-                continue
-            claim_id = raw.get("id") or raw.get("claim_id")
-            object_id = raw.get("object_entity_id") or raw.get("object_memory_id")
-            if not claim_id or not object_id:
-                continue
-            status = str(raw.get("status") or "ACTIVE").upper()
-            if status != "ACTIVE":
-                neo4j.delete_claim_projection(
-                    claim_id=str(claim_id),
-                    revision=revision,
-                    tenant_id=tenant_id,
-                )
-                continue
-            result = neo4j.upsert_claim_projection(
-                claim_id=str(claim_id),
-                subject_memory_id=str(raw.get("subject_id") or raw.get("subject_memory_id")),
-                object_memory_id=str(object_id),
-                predicate=str(raw.get("predicate") or "RELATES_TO"),
-                revision=revision,
-                properties=_neo4j_properties(raw),
-                tenant_id=tenant_id,
-            )
-            if not result.get("applied") and result.get("projected_revision") is None:
-                raise ApplicationError(
-                    "claim endpoint projection is not ready",
-                    type="ProjectionDependencyNotReady",
-                )
-
-    for key in ("children", "parents"):
-        relationships = projection.get(key)
-        if not isinstance(relationships, list):
-            continue
-        for raw in relationships:
-            if not isinstance(raw, Mapping):
-                continue
-            hierarchy_id = raw.get("id") or raw.get("hierarchy_id")
-            parent_id = raw.get("parent_id")
-            child_id = raw.get("child_id")
-            if not hierarchy_id or not parent_id or not child_id:
-                continue
-            result = neo4j.upsert_hierarchy_projection(
-                hierarchy_id=str(hierarchy_id),
-                parent_memory_id=str(parent_id),
-                child_memory_id=str(child_id),
-                revision=revision,
-                properties=_neo4j_properties(raw),
-                tenant_id=tenant_id,
-            )
-            if not result.get("applied") and result.get("projected_revision") is None:
-                raise ApplicationError(
-                    "hierarchy endpoint projection is not ready",
-                    type="ProjectionDependencyNotReady",
-                )
-
-
 @activity.defn(name="engram.project_neo4j")
 def project_neo4j_activity(dispatch_id: str) -> str:
     """Project one committed canonical mutation dispatch into Neo4j.
@@ -640,11 +587,17 @@ def project_neo4j_activity(dispatch_id: str) -> str:
             raise ApplicationError(
                 "Temporal projection requires a Neo4j projection store",
                 type="ProjectionUnavailable",
-                non_retryable=True,
             )
-        claim_status = str(
-            projection.get("claim_status") or projection.get("status") or "ACTIVE"
-        ).upper()
+        embedded_claim = projection.get("claim")
+        embedded_claim_status = (
+            embedded_claim.get("status") if isinstance(embedded_claim, Mapping) else None
+        )
+        raw_claim_status = projection.get("claim_status") or embedded_claim_status
+        if raw_claim_status is None:
+            top_level_status = str(projection.get("status") or "").upper()
+            if top_level_status in {"ACTIVE", "CONFLICTING", "SUPERSEDED", "RETRACTED"}:
+                raw_claim_status = top_level_status
+        claim_status = str(raw_claim_status or "ACTIVE").upper()
         is_delete = operation in {"DELETE", "REMOVE"} or (
             bool(claim_id) and claim_status != "ACTIVE"
         )
@@ -736,12 +689,6 @@ def project_neo4j_activity(dispatch_id: str) -> str:
                     properties=_memory_projection_properties(projection, state),
                     tenant_id=tenant_id,
                 )
-                _sync_projection_relationships(
-                    neo4j,
-                    projection,
-                    revision=revision,
-                    tenant_id=tenant_id,
-                )
         if (
             (is_claim or is_hierarchy)
             and isinstance(result, Mapping)
@@ -785,7 +732,26 @@ def mark_projection_failed_activity(dispatch_id: str, error: str) -> None:
                 type="ProjectionDispatchNotFound",
                 non_retryable=True,
             )
-        _fail_dispatch(state.control_plane, resolved_dispatch_id, error)
+        transient_markers = (
+            "ProjectionDependencyNotReady",
+            "ProjectionUnavailable",
+            "TransientError",
+            "ServiceUnavailable",
+            "SessionExpired",
+            "ConnectionError",
+            "TimeoutError",
+        )
+        failure_class = (
+            "PROJECTION_TRANSIENT"
+            if any(marker in error for marker in transient_markers)
+            else "WORKFLOW_TERMINAL"
+        )
+        _fail_dispatch(
+            state.control_plane,
+            resolved_dispatch_id,
+            error,
+            failure_class=failure_class,
+        )
     finally:
         set_current_tenant(None)
 
@@ -997,11 +963,12 @@ def canonical_gate_activity(
                 }
             else:
                 model_context = SimpleNamespace(cfg=state.cfg, core=state.core)
-                gate = _call_gate(
-                    cast(Any, model_context),
-                    _turn_pair(dict(payload)),
-                    session_summary=payload.get("session_summary"),
-                )
+                with model_request_session(event.get("session_id") or event_id):
+                    gate = _call_gate(
+                        cast(Any, model_context),
+                        _turn_pair(dict(payload)),
+                        session_summary=payload.get("session_summary"),
+                    )
             if not isinstance(gate, Mapping) or "store" not in gate:
                 raise ApplicationError(
                     "canonical gate returned invalid output",
@@ -1072,26 +1039,29 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
                 # A previous attempt already paid for the original prompt and
                 # received the known empty response.  Go directly to the
                 # reversible recovery to avoid multiplying input tokens.
-                extraction = _recover_profile_entry_extraction(
-                    cast(Any, model_context),
-                    turn_pair,
-                    session_context=payload.get("session_context"),
-                )
-            else:
-                try:
-                    extraction = _call_extract(
-                        cast(Any, model_context),
-                        turn_pair,
-                        session_context=payload.get("session_context"),
-                    )
-                except CoreModelError as err:
-                    if _EMPTY_MODEL_OUTPUT not in str(err) or not profile_recovery_applicable:
-                        raise
+                with model_request_session(event.get("session_id") or event_id):
                     extraction = _recover_profile_entry_extraction(
                         cast(Any, model_context),
                         turn_pair,
                         session_context=payload.get("session_context"),
                     )
+            else:
+                try:
+                    with model_request_session(event.get("session_id") or event_id):
+                        extraction = _call_extract(
+                            cast(Any, model_context),
+                            turn_pair,
+                            session_context=payload.get("session_context"),
+                        )
+                except CoreModelError as err:
+                    if _EMPTY_MODEL_OUTPUT not in str(err) or not profile_recovery_applicable:
+                        raise
+                    with model_request_session(event.get("session_id") or event_id):
+                        extraction = _recover_profile_entry_extraction(
+                            cast(Any, model_context),
+                            turn_pair,
+                            session_context=payload.get("session_context"),
+                        )
         if not isinstance(extraction, Mapping):
             raise ApplicationError(
                 "canonical extractor returned invalid output",

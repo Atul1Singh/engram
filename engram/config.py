@@ -77,6 +77,11 @@ class CoreModelConfig(BaseModel):
     api_key: str | None = None
     temperature: float = 1.0
     max_tokens: int = 2048
+    # Responses models count hidden reasoning against max_output_tokens. Keep
+    # the effort low so structured calls retain budget for their JSON result.
+    reasoning_effort: (
+        Literal["minimal", "low", "medium", "high", "xhigh"] | None
+    ) = "low"
     timeout_seconds: int = 60
 
 
@@ -218,7 +223,7 @@ class RetrievalConfig(BaseModel):
     l0_skip: bool = False
     max_reentries: int = 2
     max_depth: Literal["L0", "L1", "L2", "L3", "L4"] = "L4"
-    max_l1_vector_results: int = 30
+    max_l1_vector_results: int = 12
     overview_budget_tokens: int = 6000
     full_doc_budget_tokens: int = 20000
     msc_compression_threshold: float = 0.8

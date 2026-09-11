@@ -216,6 +216,22 @@ class Neo4jStore:
             raise ValueError("projection revision must be non-negative")
         return value
 
+    def _run_projection_write(self, query: str, **parameters: Any) -> dict[str, Any] | None:
+        """Execute a projection in a managed transaction.
+
+        Neo4j's managed transaction API retries transient failures such as
+        deadlocks. Bulk projection creates many relationships on the same
+        entity nodes, so relying on auto-commit writes can otherwise turn a
+        recoverable lock conflict into a terminal Temporal failure.
+        """
+
+        def write_one(tx: Any) -> dict[str, Any] | None:
+            record = tx.run(query, **parameters).single()
+            return dict(record) if record is not None else None
+
+        with self.writer().session() as session:
+            return session.execute_write(write_one)
+
     def upsert_memory_projection(
         self,
         *,
@@ -251,14 +267,13 @@ class Neo4jStore:
             "RETURN properties(n) AS node, current_revision <= $revision AS applied, "
             "coalesce(n.projected_revision, current_revision) AS projected_revision"
         )
-        with self.writer().session() as session:
-            row = session.run(
-                query,
-                tenant_id=tid,
-                memory_id=memory_id,
-                revision=projected_revision,
-                props=props,
-            ).single()
+        row = self._run_projection_write(
+            query,
+            tenant_id=tid,
+            memory_id=memory_id,
+            revision=projected_revision,
+            props=props,
+        )
         if not row:
             return {"node": {}, "applied": False, "projected_revision": None}
         return {
@@ -294,13 +309,12 @@ class Neo4jStore:
             "RETURN properties(n) AS node, current_revision <= $revision AS applied, "
             "coalesce(n.projected_revision, current_revision) AS projected_revision"
         )
-        with self.writer().session() as session:
-            row = session.run(
-                query,
-                tenant_id=tid,
-                memory_id=memory_id,
-                revision=projected_revision,
-            ).single()
+        row = self._run_projection_write(
+            query,
+            tenant_id=tid,
+            memory_id=memory_id,
+            revision=projected_revision,
+        )
         if not row:
             return {"node": {}, "applied": False, "projected_revision": None}
         return {
@@ -374,17 +388,16 @@ class Neo4jStore:
             "} "
             "RETURN edge, applied, projected_revision"
         )
-        with self.writer().session() as session:
-            row = session.run(
-                query,
-                tenant_id=tid,
-                claim_id=claim_id,
-                subject_memory_id=subject_memory_id,
-                object_memory_id=object_memory_id,
-                predicate=predicate,
-                revision=projected_revision,
-                props=props,
-            ).single()
+        row = self._run_projection_write(
+            query,
+            tenant_id=tid,
+            claim_id=claim_id,
+            subject_memory_id=subject_memory_id,
+            object_memory_id=object_memory_id,
+            predicate=predicate,
+            revision=projected_revision,
+            props=props,
+        )
         if not row:
             # The guarded write subquery emits no row when a newer edge
             # already exists. Distinguish that harmless stale delivery from
@@ -432,13 +445,12 @@ class Neo4jStore:
             "DELETE r "
             "RETURN count(r) > 0 AS applied"
         )
-        with self.writer().session() as session:
-            row = session.run(
-                query,
-                tenant_id=tid,
-                claim_id=claim_id,
-                revision=projected_revision,
-            ).single()
+        row = self._run_projection_write(
+            query,
+            tenant_id=tid,
+            claim_id=claim_id,
+            revision=projected_revision,
+        )
         return {"applied": bool(row.get("applied"))} if row else {"applied": False}
 
     def upsert_hierarchy_projection(
@@ -474,16 +486,15 @@ class Neo4jStore:
             "SET r += $props, r.projected_revision = $revision "
             "RETURN properties(r) AS edge, true AS applied, $revision AS projected_revision"
         )
-        with self.writer().session() as session:
-            row = session.run(
-                query,
-                tenant_id=tid,
-                hierarchy_id=hierarchy_id,
-                parent_id=parent_memory_id,
-                child_id=child_memory_id,
-                revision=incoming,
-                props=props,
-            ).single()
+        row = self._run_projection_write(
+            query,
+            tenant_id=tid,
+            hierarchy_id=hierarchy_id,
+            parent_id=parent_memory_id,
+            child_id=child_memory_id,
+            revision=incoming,
+            props=props,
+        )
         if not row:
             with self.reader().session() as session:
                 existing = session.run(
@@ -782,9 +793,11 @@ class Neo4jStore:
                 "UNWIND nodes AS n WITH collect(DISTINCT n) AS nodes "
                 "OPTIONAL MATCH (a)-[r]-(b) "
                 "WHERE a IN nodes AND b IN nodes "
+                "AND r IS NOT NULL "
                 "AND coalesce(r.tenant_id, $tenant_id) = $tenant_id "
                 "RETURN "
-                "[node IN nodes | {id: node.source_uri, label: node.source_uri, "
+                "[node IN nodes | {id: node.source_uri, "
+                "label: coalesce(node.canonical_name, node.display_name, node.source_uri), "
                 "source_uri: node.source_uri, node_type: node.node_type, "
                 "status: node.status, l0_abstract: node.l0_abstract}] AS nodes, "
                 "[rel IN collect(DISTINCT r) WHERE rel IS NOT NULL | "
@@ -807,9 +820,11 @@ class Neo4jStore:
                 "UNWIND nodes AS n WITH collect(DISTINCT n) AS nodes "
                 "OPTIONAL MATCH (a)-[r]-(b) "
                 "WHERE a IN nodes AND b IN nodes "
+                "AND r IS NOT NULL "
                 "AND coalesce(r.tenant_id, $tenant_id) = $tenant_id "
                 "RETURN "
-                "[node IN nodes | {id: node.source_uri, label: node.source_uri, "
+                "[node IN nodes | {id: node.source_uri, "
+                "label: coalesce(node.canonical_name, node.display_name, node.source_uri), "
                 "source_uri: node.source_uri, node_type: node.node_type, "
                 "status: node.status, l0_abstract: node.l0_abstract}] AS nodes, "
                 "[rel IN collect(DISTINCT r) WHERE rel IS NOT NULL | "

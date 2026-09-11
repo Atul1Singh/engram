@@ -1,7 +1,8 @@
 """Chat completions endpoint (§11.3).
 
 POST /api/v1/chat/completions → buffered or SSE streaming.
-Auto-creates/maintains sessions and fires background ingest on completion.
+Auto-creates/maintains sessions and records derived query history without
+feeding generated answers back into canonical ingestion.
 """
 
 from __future__ import annotations
@@ -76,17 +77,23 @@ def _append_turn_and_record(
 ) -> None:
     _bind_tenant(tenant_id)
     mgr = _manager(state)
-    sess, needs_compaction = mgr.append_turn_pair(session_id, user_msg, assistant_msg)
+    sess, needs_compaction = mgr.append_turn_pair(
+        session_id,
+        user_msg,
+        assistant_msg,
+        ingestible=False,
+    )
     user_turn = sess.turns[-2]
     asst_turn = sess.turns[-1]
     pid = pair_id_fn(session_id, user_turn.turn_idx, asst_turn.turn_idx)
     state.control_plane.record_event(
         pair_id=pid,
         session_id=session_id,
-        source="session",
-        event_type="INGEST",
+        source="retrieval_session",
+        event_type="QUERY",
         payload={
             "session_id": session_id,
+            "derived_response": True,
             "turn_pair": {
                 "user": {"content": user_msg, "turn_idx": user_turn.turn_idx},
                 "assistant": {"content": assistant_msg, "turn_idx": asst_turn.turn_idx},
@@ -94,10 +101,11 @@ def _append_turn_and_record(
             "session_context": sess.render(max_turns=10),
         },
         tenant_id=tenant_id,
+        initial_status="COMPLETE",
     )
-    # The durable ingest worker is the only component that processes RECEIVED rows.
-    # Automatic compaction is intentionally left to /sessions/{id}/compact or
-    # session close so chat completion remains a ledger-only write path.
+    # Query turns remain durable session history but are deliberately not sent
+    # to the ingestion outbox. A generated answer is derived from evidence and
+    # must never become a new independent fact on the next query.
     _ = needs_compaction
 
 
@@ -226,9 +234,8 @@ def chat_completions(
             log.exception("query failed")
             raise HTTPException(status_code=500, detail=f"query failed: {err}") from err
 
-        # Commit the session turn and event/outbox transaction before returning
-        # the response. Postgres then dispatches the durable Temporal ingest
-        # workflow; there is no process-local BackgroundTask loss window.
+        # Record the derived turn before returning. QUERY events are durable
+        # history but deliberately have no Temporal ingestion dispatch.
         _append_turn_and_record(
             state,
             session.session_id,
@@ -255,7 +262,7 @@ def chat_completions(
     _result_box: list = []
     _tenant_id = tenant_id
 
-    def _stream_and_ingest() -> Any:
+    def _stream_and_record() -> Any:
         try:
             yield from _sse_chat_stream_realtime(
                 _ctx,
@@ -279,12 +286,12 @@ def chat_completions(
                     )
                 except Exception:
                     log.exception(
-                        "stream ingest commit failed for session %s",
+                        "stream query-history commit failed for session %s",
                         _session.session_id,
                     )
 
     return StreamingResponse(
-        _stream_and_ingest(),
+        _stream_and_record(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

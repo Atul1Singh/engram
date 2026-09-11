@@ -78,6 +78,17 @@ _FRONTIER_SYSTEM = (
 )
 
 
+def _correction_max_tokens(value: int) -> int:
+    """Give a JSON-correction retry room for hidden reasoning tokens.
+
+    Reasoning-capable gateways can consume the configured output budget before
+    emitting the JSON object.  Keep the first request inexpensive, but make a
+    malformed/empty-output retry large enough to finish the response.
+    """
+
+    return min(max(int(value) * 2, 4096), 8192)
+
+
 def _supports_json_mode(api_base: str | None) -> bool:
     """Backends where we can safely ask for `response_format=json_object`.
 
@@ -184,7 +195,7 @@ class OpenAICompatCoreProvider(CoreModelProvider):
             resp = self._call_chat(
                 system=sys_text,
                 user=retry_user,
-                max_tokens=effective_max_tokens,
+                max_tokens=_correction_max_tokens(effective_max_tokens),
                 temperature=effective_temperature,
             )
             raw_text = resp.choices[0].message.content or ""
@@ -244,6 +255,10 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
             "max_output_tokens": max_tokens,
             "temperature": temperature,
         }
+        # Muse Spark otherwise may consume the entire output budget on hidden
+        # reasoning and return no visible JSON to the gate/extractor.
+        if self.cfg.reasoning_effort is not None:
+            kwargs["reasoning"] = {"effort": self.cfg.reasoning_effort}
         headers = opencode_headers(self.cfg.api_base)
         if headers:
             kwargs["extra_headers"] = headers
@@ -273,6 +288,8 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
             )
         except openai.APIError as err:
             raise CoreModelError(f"openai-responses API error: {err}") from err
+        # Let the normal JSON correction path handle an empty first response;
+        # only the final retry should raise the richer provider diagnostic.
         raw_text = _response_output_text(resp)
 
         try:
@@ -285,10 +302,10 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
                     f"{user_prompt}\n\nYour previous response was not valid JSON. "
                     "Respond with ONLY the JSON object, no prose or fences."
                 ),
-                max_tokens=effective_max_tokens,
+                max_tokens=_correction_max_tokens(effective_max_tokens),
                 temperature=effective_temperature,
             )
-            raw_text = _response_output_text(resp)
+            raw_text = _require_response_output_text(resp)
             output = self.extract_json(raw_text)
 
         latency_ms = (time.perf_counter() - started) * 1000
@@ -520,3 +537,25 @@ def _response_output_text(response: Any) -> str:
                 if text:
                     parts.append(str(text))
     return "".join(parts)
+
+
+def _require_response_output_text(response: Any) -> str:
+    """Return visible text or raise an actionable provider diagnostic."""
+    text = _response_output_text(response)
+    if text.strip():
+        return text
+
+    status = getattr(response, "status", "unknown")
+    incomplete = getattr(response, "incomplete_details", None)
+    reason = getattr(incomplete, "reason", None) if incomplete else None
+    usage = getattr(response, "usage", None)
+    output_tokens = getattr(usage, "output_tokens", None) if usage else None
+    detail = f"status={status}"
+    if reason:
+        detail += f", incomplete_reason={reason}"
+    if output_tokens is not None:
+        detail += f", output_tokens={output_tokens}"
+    raise CoreModelError(
+        "openai-responses returned no visible output "
+        f"({detail}); reduce reasoning effort or increase max_tokens"
+    )

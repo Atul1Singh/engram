@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -36,6 +36,7 @@ class Turn:
     content: str
     timestamp: str  # ISO 8601
     turn_idx: int
+    ingestible: bool = True
 
 
 @dataclass
@@ -112,15 +113,34 @@ class SessionManager:
         self.cache.delete(session_id)
 
     def append_turn_pair(
-        self, session_id: str, user: str, assistant: str
+        self,
+        session_id: str,
+        user: str,
+        assistant: str,
+        *,
+        ingestible: bool = True,
     ) -> tuple[SessionState, bool]:
         """Append a (user, assistant) pair. Returns (state, needs_compaction)."""
         state = self.get(session_id) or SessionState(session_id=session_id)
         now = datetime.now(timezone.utc).isoformat()
         next_idx = state.turns[-1].turn_idx + 1 if state.turns else 0
-        state.turns.append(Turn(role="user", content=user, timestamp=now, turn_idx=next_idx))
         state.turns.append(
-            Turn(role="assistant", content=assistant, timestamp=now, turn_idx=next_idx + 1)
+            Turn(
+                role="user",
+                content=user,
+                timestamp=now,
+                turn_idx=next_idx,
+                ingestible=ingestible,
+            )
+        )
+        state.turns.append(
+            Turn(
+                role="assistant",
+                content=assistant,
+                timestamp=now,
+                turn_idx=next_idx + 1,
+                ingestible=ingestible,
+            )
         )
         needs_compact = self._needs_compaction(state)
         if needs_compact and state.status == "ACTIVE":
@@ -230,32 +250,48 @@ def commit_session(
     state.status = "COMMITTING"
     manager._persist(state)
 
+    ingestible_turns = [turn for turn in state.turns if turn.ingestible]
     if control_plane is not None:
         _reenqueue_for_ingest(control_plane, state.session_id, state.turns, tenant_id=tid)
 
-    summary, key_facts, key_entities = _summarize_for_commit(core, state)
-    if summary:
-        state.compacted = (state.compacted + "\n" + summary) if state.compacted else summary
-    state.key_facts = list(dict.fromkeys([*state.key_facts, *key_facts]))
-    state.key_entities = list(dict.fromkeys([*state.key_entities, *key_entities]))
+    if ingestible_turns:
+        summary, key_facts, key_entities = _summarize_for_commit(
+            core,
+            state,
+            turns=ingestible_turns,
+        )
+        if summary:
+            state.compacted = (state.compacted + "\n" + summary) if state.compacted else summary
+        state.key_facts = list(dict.fromkeys([*state.key_facts, *key_facts]))
+        state.key_entities = list(dict.fromkeys([*state.key_entities, *key_entities]))
 
-    durable_summary = state.compacted or summary or state.render(max_turns=50)
-    if memory_repository is not None:
-        _commit_canonical_session_summary(
-            repository=memory_repository,
-            state=state,
-            summary=durable_summary,
-            tenant_id=tid,
+        # Only explicitly ingestible turns may create canonical long-term
+        # memory. Retrieval-generated answers stay available as session
+        # history, but cannot reinforce themselves as new evidence.
+        canonical_state = replace(
+            state,
+            turns=ingestible_turns,
+            compacted=None,
+            key_facts=key_facts,
+            key_entities=key_entities,
         )
-    elif fs is not None and neo4j is not None and embed is not None:
-        _write_session_summary_node(
-            state=state,
-            fs=fs,
-            neo4j=neo4j,
-            embed=embed,
-            summary=durable_summary,
-            tenant_id=tid,
-        )
+        durable_summary = summary or canonical_state.render(max_turns=50)
+        if memory_repository is not None:
+            _commit_canonical_session_summary(
+                repository=memory_repository,
+                state=canonical_state,
+                summary=durable_summary,
+                tenant_id=tid,
+            )
+        elif fs is not None and neo4j is not None and embed is not None:
+            _write_session_summary_node(
+                state=canonical_state,
+                fs=fs,
+                neo4j=neo4j,
+                embed=embed,
+                summary=durable_summary,
+                tenant_id=tid,
+            )
 
     state.status = "COMMITTED"
     manager._persist(state)
@@ -317,12 +353,16 @@ def _commit_canonical_session_summary(
 def _summarize_for_commit(
     core: CoreModelProvider,
     state: SessionState,
+    *,
+    turns: list[Turn] | None = None,
 ) -> tuple[str, list[str], list[str]]:
+    selected_turns = state.turns if turns is None else turns
     turn_history = [
-        {"role": t.role, "content": t.content, "turn_idx": t.turn_idx} for t in state.turns
+        {"role": t.role, "content": t.content, "turn_idx": t.turn_idx}
+        for t in selected_turns
     ]
     if not turn_history:
-        return state.compacted or "", list(state.key_facts), list(state.key_entities)
+        return "", [], []
     prompt = prompts.render(
         "session_compact",
         turn_history=turn_history,
@@ -407,7 +447,12 @@ def _reenqueue_for_ingest(
     pairs: list[tuple[Turn, Turn]] = []
     i = 0
     while i < len(turns) - 1:
-        if turns[i].role == "user" and turns[i + 1].role == "assistant":
+        if (
+            turns[i].role == "user"
+            and turns[i + 1].role == "assistant"
+            and turns[i].ingestible
+            and turns[i + 1].ingestible
+        ):
             pairs.append((turns[i], turns[i + 1]))
             i += 2
         else:

@@ -106,6 +106,23 @@ _PREDICATE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("live", "lives", "located", "location", "move", "moved", "city"), "LOCATED_IN"),
 )
 
+_IDENTITY_PROFILE_QUERY = re.compile(
+    r"^\s*who(?:\s+is|'s)\s+"
+    r"([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*){0,2})"
+    r"\s*[?!.]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _identity_profile_hint(query: str) -> str | None:
+    match = _IDENTITY_PROFILE_QUERY.match(query)
+    if match is None:
+        return None
+    value = re.sub(r"\s+", " ", match.group(1)).strip()
+    if any(part.casefold() in _STOP_ENTITY_WORDS for part in value.split()):
+        return None
+    return value
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -232,6 +249,7 @@ class AdaptivePlanner:
         asks_overview = bool(
             re.search(r"\b(overview|summary|summarize|profile|tell me about|describe)\b", lowered)
         )
+        asks_identity_profile = _identity_profile_hint(clean) is not None
         asks_relationship = bool(
             re.search(
                 r"\b(connected|connection|relationship|related|path|through|between|neighbou?r|"
@@ -262,6 +280,14 @@ class AdaptivePlanner:
             intent = RetrievalIntent.HISTORY
             route = RetrievalRoute.L4
             reason = "explicit historical request"
+        elif asks_identity_profile and entities:
+            # A direct identity question with an exact alias should use
+            # canonical current relationships first. This is both more
+            # precise and cheaper than vector-searching every episode that
+            # mentions the same person.
+            intent = RetrievalIntent.OVERVIEW
+            route = RetrievalRoute.L1
+            reason = "exact entity profile can use canonical current relationships"
         elif asks_overview:
             intent = RetrievalIntent.OVERVIEW
             route = RetrievalRoute.L3
@@ -394,6 +420,9 @@ def _extract_entities(query: str) -> list[str]:
     """Extract conservative identity hints; aliases remain repository-owned."""
 
     values: list[str] = []
+    identity_hint = _identity_profile_hint(query)
+    if identity_hint:
+        values.append(identity_hint)
     quoted = re.findall(r"[\"']([^\"']{1,120})[\"']", query)
     values.extend(quoted)
     # Release/version identifiers are commonly lowercase and punctuated, so

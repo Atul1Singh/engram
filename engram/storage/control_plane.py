@@ -81,7 +81,8 @@ class ControlPlaneQueries:
             self.get_conn()
             .execute(
                 "SELECT event_id, pair_id, payload, created_at FROM events "
-                "WHERE tenant_id = ? AND session_id = ? AND event_type = 'INGEST' "
+                "WHERE tenant_id = ? AND session_id = ? "
+                "AND event_type IN ('INGEST', 'QUERY') "
                 "ORDER BY created_at ASC, event_id ASC",
                 (tenant_id, session_id),
             )
@@ -105,7 +106,7 @@ class ControlPlaneQueries:
                 "SELECT session_id, COUNT(*) AS pair_count, MIN(created_at) AS created_at, "
                 "MAX(created_at) AS last_active FROM events "
                 "WHERE tenant_id = ? AND session_id IS NOT NULL AND session_id != '' "
-                "AND event_type = 'INGEST' GROUP BY session_id "
+                "AND event_type IN ('INGEST', 'QUERY') GROUP BY session_id "
                 "ORDER BY last_active DESC, session_id ASC",
                 (tenant_id,),
             )
@@ -127,7 +128,8 @@ class ControlPlaneQueries:
             params: tuple[Any, ...] = (limit,) if tenant_id is None else (tenant_id, limit)
             rows = conn.execute(
                 "WITH picked AS ("
-                "SELECT event_id FROM events WHERE status = 'RECEIVED'"
+                "SELECT event_id FROM events WHERE status = 'RECEIVED' "
+                "AND event_type = 'INGEST'"
                 f"{tenant_filter} ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT ?"
                 ") UPDATE events e SET status = 'PROCESSING', "
                 "processed_at = CURRENT_TIMESTAMP, error_message = NULL "

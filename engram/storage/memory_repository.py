@@ -1181,7 +1181,11 @@ class MemoryRepository:
             "mutation_type": mutation.mutation_type,
             "operation": mutation.payload.get("operation") or mutation.mutation_type,
             "revision": mutation.payload.get("revision") or mutation.revision,
-            "status": mutation.status,
+            # Mutation execution state and projected resource lifecycle are
+            # different domains. Using the generic ``status`` key here caused
+            # an APPLIED mutation to be mistaken for a non-ACTIVE claim and
+            # silently routed through the relationship-delete path.
+            "mutation_status": mutation.status,
         }
         if mutation.result_memory_id is not None:
             projection.setdefault("memory_id", str(mutation.result_memory_id))
@@ -1865,6 +1869,37 @@ class MemoryRepository:
             # version and evidence rows advance.  This is intentionally done
             # before dispatch creation so every projection observes the final
             # node revision from this transaction.
+            #
+            # Conversation episodes are the source/document anchor in the
+            # semantic graph.  Persist an explicit hierarchy edge for every
+            # entity mentioned by the event so the graph can be explored from
+            # the episode instead of leaving the canonical nodes disconnected.
+            hierarchy_ids: list[str] = []
+            dispatch_ids: list[str] = []
+            for position, entity_id in enumerate(sorted(entity_ids, key=str)):
+                edge = bound.add_hierarchy(
+                    parent_id=episode.id,
+                    child_id=entity_id,
+                    position=position,
+                    metadata={
+                        "source": "canonical-conversation",
+                        "relation": "MENTIONS",
+                        "source_event_id": event_key,
+                    },
+                    tenant_id=tenant,
+                    emit_projection=True,
+                )
+                hierarchy_ids.append(str(edge.id))
+                hierarchy_dispatch = conn.execute(
+                    "SELECT dispatch_id FROM workflow_dispatches "
+                    "WHERE tenant_id = ? AND workflow_type = 'PROJECTION' "
+                    "AND payload->>'hierarchy_id' = ? "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (tenant, str(edge.id)),
+                ).fetchone()
+                if hierarchy_dispatch is not None:
+                    dispatch_ids.append(str(hierarchy_dispatch["dispatch_id"]))
+
             entity_version_ids: list[str] = []
             entity_body = resolved_text or body
             for entity_id in sorted(entity_ids, key=str):
@@ -1908,7 +1943,6 @@ class MemoryRepository:
                     tenant_id=tenant,
                 )
 
-            dispatch_ids: list[str] = []
             for node_id in sorted(affected_nodes, key=str):
                 node = bound._require_node(conn, tenant, node_id)
                 dispatch = bound._enqueue_dispatch_in_tx(
@@ -1955,6 +1989,7 @@ class MemoryRepository:
                 "version_ids": [str(version.id), *entity_version_ids],
                 "entity_ids": [str(item) for item in sorted(entity_ids, key=str)],
                 "claim_ids": [str(item.id) for item in claims],
+                "hierarchy_ids": hierarchy_ids,
                 "dispatch_ids": dispatch_ids,
                 "replayed": False,
             }
@@ -2841,6 +2876,46 @@ class MemoryRepository:
                 + " AND (valid_from IS NULL OR valid_from <= ?)"
                 + " AND (valid_until IS NULL OR valid_until > ?) "
                 "ORDER BY valid_from DESC NULLS LAST, asserted_at DESC, created_at DESC",
+                (*params, effective_at, effective_at),
+            )
+            .fetchall()
+        )
+        return [_claim_from_row(row) for row in rows]
+
+    def get_current_related_claims(
+        self,
+        entity_id: uuid.UUID,
+        *,
+        predicate: str | None = None,
+        at: datetime | date | None = None,
+        tenant_id: str | None = None,
+    ) -> list[MemoryClaim]:
+        """Return active claims where an entity is subject or object.
+
+        Entity-profile questions need both directions. For example, the
+        canonical relationship ``Atul --HAS_MANAGER--> Rahul`` is essential
+        evidence for "Who is Rahul?" even though Rahul is the object rather
+        than the claim subject.
+        """
+
+        tenant = self._tenant(tenant_id)
+        effective_at = _datetime(at, default=datetime.now(timezone.utc))
+        predicate_clause = "" if predicate is None else " AND predicate = ?"
+        params: tuple[Any, ...] = (
+            (tenant, entity_id, entity_id)
+            if predicate is None
+            else (tenant, entity_id, entity_id, normalize_predicate(predicate))
+        )
+        rows = (
+            self._tenant_connection(tenant)
+            .execute(
+                "SELECT * FROM memory_claims WHERE tenant_id = ? "
+                "AND (subject_id = ? OR object_entity_id = ?) "
+                "AND status = 'ACTIVE'"
+                + predicate_clause
+                + " AND (valid_from IS NULL OR valid_from <= ?)"
+                + " AND (valid_until IS NULL OR valid_until > ?) "
+                "ORDER BY asserted_at DESC, created_at DESC",
                 (*params, effective_at, effective_at),
             )
             .fetchall()

@@ -417,6 +417,54 @@ async def admin_memories(
     return list_memories(prefix=prefix, limit=limit, cursor=cursor)
 
 
+@admin_router.get("/admin/api/memories/detail")
+async def admin_memory_detail(
+    request: Request,
+    source_uri: str = Query(..., min_length=1),
+):
+    """Return the canonical PostgreSQL snapshot used by the KG detail panel."""
+
+    verify_ui_auth(request)
+    state, tenant = _bind_default_tenant()
+    from engram.api.routes.memories import get_memory
+
+    memory = get_memory(source_uri)
+    payload = memory.model_dump(mode="json")
+    repository = state.memory_repository
+    if repository is None:
+        return payload
+    node = repository.resolve_memory_ref(
+        source_uri,
+        tenant_id=tenant.tenant_id,
+        include_historical=True,
+    )
+    if node is None:
+        return payload
+    payload.update(
+        {
+            "canonical_name": node.canonical_name,
+            "origin_event_id": node.origin_event_id,
+            "created_at": _serialize_timestamp(node.created_at),
+            "updated_at": _serialize_timestamp(node.updated_at),
+        }
+    )
+    if node.origin_event_id:
+        event = state.control_plane.get_event(
+            node.origin_event_id,
+            tenant_id=tenant.tenant_id,
+        )
+        if event is not None:
+            payload["source_event"] = {
+                "event_id": event.get("event_id"),
+                "session_id": event.get("session_id"),
+                "source": event.get("source"),
+                "status": event.get("status"),
+                "created_at": _serialize_timestamp(event.get("created_at")),
+                "turn_pair": _event_pair(event),
+            }
+    return payload
+
+
 @admin_router.post("/admin/api/ingest")
 async def admin_ingest(request: Request, req: schemas.IngestRequest):
     verify_ui_auth(request)
@@ -506,11 +554,15 @@ async def admin_kg_graph(
     limit: int = Query(default=100, ge=1, le=500),
     type: Literal[
         "ENTITY",
+        "EPISODE",
         "EVENT",
         "FACT",
         "DOCUMENT",
         "DIRECTORY",
         "SESSION_SUMMARY",
+        "COLLECTION",
+        "PROFILE",
+        "PREFERENCE",
         "PROJECT",
         "FILE",
         "CLASS",

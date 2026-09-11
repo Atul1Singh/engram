@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -33,6 +34,7 @@ from engram.retrieval.domain import (
     EvidenceAssessment,
     MemoryRepository,
     RetrievalCandidate,
+    RetrievalIntent,
     RetrievalPlan,
     RetrievalRoute,
     TemporalKind,
@@ -309,6 +311,7 @@ def _run_query(
         md.candidates_discovered += discovered
         verified.extend(route_rows)
         verified = _dedupe_verified(verified)
+        verified = _rank_and_limit_semantic_evidence(verified, plan)
         md.nodes_retrieved = len(verified)
         md.verified_evidence = len(verified)
         md.canonical_revision = _latest_revision(verified)
@@ -349,13 +352,14 @@ def _retrieve_route(
     """Retrieve one capability and enforce PG hydration for discovery."""
 
     if route is RetrievalRoute.L2:
-        raw_rows, _ = _repository_retrieve(repository, plan, route, tenant_id=tenant_id)
-        # L2 is a discovery capability.  A canonical repository may expose
-        # only exact/history reads (and therefore return no L2 rows); Neo4j is
-        # still an approved discovery fallback.  Hydration below remains
-        # mandatory before any candidate can become evidence.
+        # L2 uses Neo4j only to discover a small, relevance-ranked set of
+        # stable IDs. PostgreSQL hydration below remains mandatory before any
+        # candidate can become evidence. If the replaceable projection is
+        # unavailable, canonical PostgreSQL neighbor retrieval is the safe
+        # (but broader) degraded fallback.
+        raw_rows = _neo_discover(ctx, plan, tenant_id=tenant_id)
         if not raw_rows:
-            raw_rows = _neo_discover(ctx, plan, tenant_id=tenant_id)
+            raw_rows, _ = _repository_retrieve(repository, plan, route, tenant_id=tenant_id)
         discovered_count = len(raw_rows)
         canonical_neighbors = [
             RetrievalCandidate.from_row(row)
@@ -684,7 +688,10 @@ def _retrieve_typed_repository(
                         log.warning("could not enqueue stale overview regeneration: %s", err)
         return rows
 
-    if route is RetrievalRoute.L4:
+    profile_lookup = route is RetrievalRoute.L1 and plan.intent is RetrievalIntent.OVERVIEW
+    if profile_lookup:
+        method_name = "get_current_related_claims"
+    elif route is RetrievalRoute.L4:
         method_name = "get_claim_history"
     elif plan.temporal_scope.kind in {TemporalKind.AS_OF, TemporalKind.BEFORE}:
         method_name = "get_claims_as_of"
@@ -696,10 +703,13 @@ def _retrieve_typed_repository(
     rows = []
     for subject_id in subject_ids:
         kwargs: dict[str, Any] = {
-            "subject_id": subject_id,
             "predicate": plan.predicate_hint,
             "tenant_id": tenant_id,
         }
+        if profile_lookup:
+            kwargs["entity_id"] = subject_id
+        else:
+            kwargs["subject_id"] = subject_id
         if method_name == "get_claims_as_of" or route is RetrievalRoute.L1:
             kwargs["at"] = plan.temporal_scope.point
         try:
@@ -882,9 +892,14 @@ def _attach_typed_state(
         "status": _field(node, "status") or candidate.status,
         "source_uri": _field(node, "canonical_uri"),
         "subject_name": _field(node, "canonical_name"),
-        "body": _field(version, "body"),
-        "abstract": _field(version, "abstract"),
     }
+    # Structured claims are already the narrow canonical evidence. Attaching
+    # the entity's latest narrative body to every claim duplicates context
+    # and can reintroduce a previously generated conversational answer. Whole
+    # memory/version candidates still receive their canonical body below.
+    if not candidate.predicate:
+        updates["body"] = _field(version, "body")
+        updates["abstract"] = _field(version, "abstract")
     object_id = _coerce_uuid(candidate.object_entity_id)
     get_memory = getattr(repository, "get_memory", None)
     if object_id is not None and callable(get_memory):
@@ -1244,6 +1259,174 @@ def _dedupe_verified(rows: Sequence[VerifiedEvidence]) -> list[VerifiedEvidence]
     return out
 
 
+_SEMANTIC_RANK_STOP_WORDS = {
+    "about",
+    "and",
+    "are",
+    "did",
+    "does",
+    "for",
+    "from",
+    "have",
+    "how",
+    "into",
+    "please",
+    "that",
+    "the",
+    "this",
+    "was",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "with",
+}
+
+
+def _rank_and_limit_semantic_evidence(
+    rows: Sequence[VerifiedEvidence],
+    plan: RetrievalPlan,
+) -> list[VerifiedEvidence]:
+    """Rank and globally bound semantic evidence after PG verification.
+
+    Existing vector scores remain the primary ordering signal. Canonical
+    fallback rows have no vector score, so deterministic query coverage ranks
+    them before the cap is applied. Claim confidence is deliberately not
+    mixed into retrieval relevance.
+    """
+
+    if plan.intent is RetrievalIntent.OVERVIEW:
+        return _rank_profile_evidence(rows, plan)
+    if plan.intent.value not in {"semantic", "general"}:
+        return list(rows)
+
+    ranked: list[tuple[tuple[float, float, float, int], VerifiedEvidence]] = []
+    for position, row in enumerate(rows):
+        lexical_score = _semantic_lexical_score(plan.query, row)
+        vector_score = row.retrieval_score
+        score = (
+            1.0 if vector_score is not None else 0.0,
+            float(vector_score or lexical_score),
+            lexical_score,
+            -position,
+        )
+        ranked.append((score, row))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [row for _, row in ranked[: plan.max_candidates]]
+
+
+_PROFILE_PREDICATE_PRIORITY = {
+    "HAS_MANAGER": 100,
+    "MANAGES": 100,
+    "HAS_ASSISTANT_MANAGER": 95,
+    "HAS_ROLE": 95,
+    "WORKS_AT": 90,
+    "MEMBER_OF": 85,
+    "WORKING_ON": 80,
+    "LOCATED_IN": 75,
+    "APPROVES": 55,
+    "REQUESTS": 45,
+}
+
+
+def _rank_profile_evidence(
+    rows: Sequence[VerifiedEvidence],
+    plan: RetrievalPlan,
+) -> list[VerifiedEvidence]:
+    """Keep entity profiles compact and centered on identity-bearing facts."""
+
+    ranked = sorted(
+        enumerate(rows),
+        key=lambda item: (
+            _PROFILE_PREDICATE_PRIORITY.get(str(item[1].predicate or "").upper(), 20),
+            item[1].claim_confidence or 0.0,
+            _semantic_lexical_score(plan.query, item[1]),
+            -item[0],
+        ),
+        reverse=True,
+    )
+    selected: list[VerifiedEvidence] = []
+    seen: set[str] = set()
+    limit = min(plan.max_candidates, 5)
+    for _, row in ranked:
+        identity = _profile_fact_identity(row)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        selected.append(row)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+_PROFILE_VALUE_STOP_WORDS = {"a", "an", "fictional", "for", "of", "story", "the"}
+
+
+def _profile_fact_identity(row: VerifiedEvidence) -> str:
+    """Collapse wording variants without merging genuinely different facts."""
+
+    predicate = str(row.predicate or "").upper()
+    subject = _profile_value_key(row.subject_name or row.subject_id)
+    object_value = _profile_value_key(
+        row.object_entity_name or row.object_entity_id or row.object_value
+    )
+    if predicate == "HAS_MANAGER":
+        return f"MANAGER|{object_value}|{subject}"
+    if predicate == "MANAGES":
+        return f"MANAGER|{subject}|{object_value}"
+    return f"{predicate}|{subject}|{object_value}"
+
+
+def _profile_value_key(value: Any) -> str:
+    tokens = {
+        token
+        for token in re.findall(r"[a-z0-9]+", str(value or "").casefold().replace("_", " "))
+        if token not in _PROFILE_VALUE_STOP_WORDS
+    }
+    return " ".join(sorted(tokens))
+
+
+def _semantic_lexical_score(query: str, row: VerifiedEvidence) -> float:
+    query_terms = {
+        _semantic_term_root(token)
+        for token in re.findall(r"[a-z0-9][a-z0-9_-]+", query.casefold())
+        if len(token) > 2 and token not in _SEMANTIC_RANK_STOP_WORDS
+    }
+    if not query_terms:
+        return 0.0
+    searchable = " ".join(
+        str(value)
+        for value in (
+            row.content,
+            row.subject_name,
+            row.predicate,
+            row.object_entity_name,
+            row.object_value,
+        )
+        if value is not None
+    ).casefold()
+    searchable_terms = {
+        _semantic_term_root(token)
+        for token in re.findall(r"[a-z0-9][a-z0-9_-]+", searchable)
+    }
+    return len(query_terms & searchable_terms) / len(query_terms)
+
+
+def _semantic_term_root(term: str) -> str:
+    """Normalize common English inflections without a model dependency."""
+
+    if term.endswith("ies") and len(term) > 4:
+        return f"{term[:-3]}y"
+    if term.endswith("ing") and len(term) > 5:
+        return term[:-3]
+    if term.endswith("ed") and len(term) > 4:
+        return term[:-2]
+    if term.endswith("s") and len(term) > 3:
+        return term[:-1]
+    return term
+
+
 def _latest_revision(rows: Sequence[VerifiedEvidence]) -> int | None:
     revisions = [row.canonical_revision for row in rows if row.canonical_revision is not None]
     return max(revisions) if revisions else None
@@ -1274,6 +1457,8 @@ def _finish_query(
     # small supported predicate set directly both improves factual precision
     # and avoids spending answer-model tokens on routine lookups.
     deterministic_answer = _deterministic_current_answer(plan, assessment)
+    if deterministic_answer is None:
+        deterministic_answer = _deterministic_profile_answer(plan, assessment)
     if deterministic_answer is not None:
         md.total_context_tokens = 0
         md.answer_mode = "deterministic-canonical"
@@ -1354,7 +1539,18 @@ def _finish_query(
                 "You are Engram's final answer generator. Use only the verified "
                 "canonical evidence in the context. Preserve the stated "
                 "answerability state, temporal scope, and uncertainty. "
-                "Do not infer missing facts from similarity scores."
+                "Do not infer missing facts from similarity scores. Answer the "
+                "user's exact question in the first sentence, then add only "
+                "useful supporting facts. For an entity profile, prioritize "
+                "identity, role, organization or project, and important current "
+                "relationships. Preserve relationship direction exactly. Do not "
+                "describe how many memories, events, or chapters mention a fact "
+                "unless the user asks for provenance or history. Do not append a "
+                "generic no-more-evidence disclaimer when the retrieval state is "
+                "ANSWERABLE. Avoid internal retrieval terminology and repeated "
+                "facts. In entity profiles, render machine-style scalar values "
+                "such as project_orion as readable names and state qualifiers "
+                "such as fictional only once. Prefer two to four concise sentences."
             ),
             msc=msc,
             user_query=query,
@@ -1430,6 +1626,151 @@ def _deterministic_current_answer(
         subject=next(iter(subject_names)),
         objects=_join_answer_values(values),
     )
+
+
+def _deterministic_profile_answer(
+    plan: RetrievalPlan,
+    assessment: EvidenceAssessment,
+) -> str | None:
+    """Render an exact entity profile from current canonical relationships.
+
+    Identity questions such as ``Who is Rahul?`` do not need a generative
+    model once PostgreSQL has supplied a compact, verified claim set.  Keeping
+    this path deterministic prevents wording drift, avoids leaking storage
+    spellings such as ``project_orion``, and spends no frontier-model tokens.
+    """
+
+    if (
+        assessment.state is not AnswerabilityState.ANSWERABLE
+        or plan.intent is not RetrievalIntent.OVERVIEW
+        or plan.primary_route is not RetrievalRoute.L1
+        or plan.temporal_scope.kind is not TemporalKind.CURRENT
+        or len(plan.entity_hints) != 1
+    ):
+        return None
+
+    rows = [row for row in assessment.verified_evidence if row.predicate]
+    if not rows:
+        return None
+    target = _profile_target_name(plan.entity_hints[0], rows)
+    if not target:
+        return None
+
+    clauses: list[tuple[str, bool]] = []
+    for row in rows:
+        predicate = normalize_predicate(row.predicate or "").canonical_predicate
+        subject = str(row.subject_name or "").strip()
+        object_raw = row.object_entity_name
+        if not object_raw and row.object_entity_id is None:
+            object_raw = _answer_scalar(row.object_value)
+        object_value, fictional = _clean_profile_answer_value(object_raw)
+        if not object_value:
+            continue
+
+        target_is_subject = _same_profile_entity(subject, target)
+        target_is_object = _same_profile_entity(row.object_entity_name, target)
+        clause: str | None = None
+        if predicate == "MANAGES":
+            if target_is_subject:
+                clause = f"is {object_value}'s manager"
+            elif target_is_object and subject:
+                clause = f"is managed by {subject}"
+        elif predicate == "HAS_MANAGER":
+            if target_is_subject:
+                clause = f"reports to {object_value}"
+            elif target_is_object and subject:
+                clause = f"is {subject}'s manager"
+        elif predicate == "HAS_ASSISTANT_MANAGER":
+            if target_is_subject:
+                clause = f"has {object_value} as assistant manager"
+            elif target_is_object and subject:
+                clause = f"is {subject}'s assistant manager"
+        elif not target_is_subject:
+            continue
+        elif predicate == "HAS_ROLE":
+            clause = f"serves as {object_value}"
+        elif predicate == "WORKS_AT":
+            clause = f"works at {object_value}"
+        elif predicate == "MEMBER_OF":
+            clause = f"is a member of {object_value}"
+        elif predicate == "WORKING_ON":
+            clause = f"works on {object_value}"
+        elif predicate == "LOCATED_IN":
+            clause = f"is located in {object_value}"
+        elif predicate == "APPROVES":
+            clause = f"approves {_profile_approval_object(object_value)}"
+        elif predicate == "REQUESTS":
+            clause = f"requested {object_value}"
+        if clause:
+            clauses.append((clause, fictional))
+
+    clauses = _dedupe_profile_clauses(clauses)[:3]
+    if not clauses:
+        return None
+    prefix = "Within the uploaded story, " if any(flag for _, flag in clauses) else ""
+    first = clauses[:2]
+    answer = f"{prefix}{target} {_join_answer_values([clause for clause, _ in first])}."
+    if len(clauses) == 3:
+        answer += f" {target} {_profile_also_clause(clauses[2][0])}."
+    return answer
+
+
+def _profile_target_name(
+    hint: str,
+    rows: Sequence[VerifiedEvidence],
+) -> str:
+    for row in rows:
+        for value in (row.subject_name, row.object_entity_name):
+            if value and _same_profile_entity(value, hint):
+                return str(value).strip()
+    value, _ = _clean_profile_answer_value(hint)
+    return value
+
+
+def _same_profile_entity(value: Any, target: str) -> bool:
+    return _profile_value_key(value) == _profile_value_key(target)
+
+
+def _clean_profile_answer_value(value: Any) -> tuple[str, bool]:
+    text = str(value or "").strip()
+    fictional = bool(re.search(r"\bfictional\b", text, flags=re.IGNORECASE))
+    text = re.sub(r"\bfictional\b\s*", "", text, flags=re.IGNORECASE)
+    snake_case = bool(text) and bool(re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)+", text))
+    text = re.sub(r"[_\s]+", " ", text).strip()
+    if snake_case:
+        text = text.title()
+    return text, fictional
+
+
+def _dedupe_profile_clauses(
+    clauses: Sequence[tuple[str, bool]],
+) -> list[tuple[str, bool]]:
+    output: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for clause, fictional in clauses:
+        identity = _profile_value_key(clause)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        output.append((clause, fictional))
+    return output
+
+
+def _profile_also_clause(clause: str) -> str:
+    if clause.startswith("is "):
+        return f"is also {clause[3:]}"
+    if clause.startswith("has "):
+        return f"also has {clause[4:]}"
+    return f"also {clause}"
+
+
+def _profile_approval_object(value: str) -> str:
+    first_word = value.split(maxsplit=1)[0].casefold()
+    if first_word in {"a", "an", "the", "this", "that"}:
+        return value
+    if re.search(r"\b(checklist|design|document|plan|proposal|report)\b", value, re.I):
+        return f"the {value}"
+    return value
 
 
 def _answer_scalar(value: Any) -> str:
