@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from engram.config import EngramConfig
 from engram.models.embeddings import EmbeddingService
 from engram.storage import build_control_plane_store
 from engram.storage.filesystem import FilesystemStore
+from engram.storage.lexical import projection_text
 from engram.storage.memory_repository import MemoryRepository
 from engram.storage.neo4j_store import Neo4jStore
 from engram.storage.postgres import PostgresStore
@@ -199,6 +201,12 @@ def _rebuild_canonical(
                 stats["failed"] += 1
                 continue
             snapshots[node.id] = snapshot
+            if node.status == "DELETED":
+                neo4j.delete_memory_projection(
+                    memory_id=str(node.id), revision=node.revision, tenant_id=tenant_id
+                )
+                stats["nodes_written"] += 1
+                continue
             version = snapshot.current_version
             abstract = (
                 version.abstract
@@ -222,6 +230,14 @@ def _rebuild_canonical(
                     if value is None or isinstance(value, (str, int, float, bool))
                 },
             }
+            properties["search_text"] = projection_text(
+                {
+                    "node_properties": asdict(node),
+                    "current_version": asdict(version) if version else {},
+                    "claims": [asdict(claim) for claim in snapshot.claims],
+                    "aliases": [asdict(alias) for alias in snapshot.aliases],
+                }
+            )
             neo4j.upsert_memory_projection(
                 memory_id=str(node.id),
                 revision=node.revision,

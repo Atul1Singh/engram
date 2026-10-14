@@ -121,6 +121,7 @@ async def _lifespan(app: FastAPI):
             embed=state.embed,
             overview_cache=state.overview_cache,
             memory_repository=state.memory_repository,
+            session_cache=state.session_cache,
         )
         _cons_handle = start_consolidation(cons_ctx, redis_url=redis_url)
         log.info("consolidation worker started (leased=%s)", bool(redis_url))

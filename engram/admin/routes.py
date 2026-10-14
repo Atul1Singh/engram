@@ -194,13 +194,12 @@ def _serialize_timestamp(value: object) -> str:
 
 
 def _event_pair(event: dict) -> dict | None:
-    """Read a user/assistant pair from a durable ingest event."""
+    """Read the source pair for the memory-details view."""
     payload = event.get("payload") or {}
     pair = payload.get("turn_pair") or payload.get("turn_group")
     if not isinstance(pair, dict):
         return None
-    user = pair.get("user")
-    assistant = pair.get("assistant")
+    user, assistant = pair.get("user"), pair.get("assistant")
     if not isinstance(user, dict) or not isinstance(assistant, dict):
         return None
     if not isinstance(user.get("content"), str) or not isinstance(assistant.get("content"), str):
@@ -213,79 +212,76 @@ def _event_pair(event: dict) -> dict | None:
     }
 
 
-def _cache_pairs(session_id: str, data: dict) -> list[dict]:
-    """Convert cached session turns into deterministic, de-duplicable pairs."""
-    turns = data.get("turns") or []
-    pairs: list[dict] = []
-    index = 0
-    while index + 1 < len(turns):
-        user, assistant = turns[index], turns[index + 1]
-        if user.get("role") != "user" or assistant.get("role") != "assistant":
-            index += 1
-            continue
-        user_idx, assistant_idx = user.get("turn_idx"), assistant.get("turn_idx")
-        key = (
-            pair_id_fn(session_id, user_idx, assistant_idx)
-            if isinstance(user_idx, int) and isinstance(assistant_idx, int)
-            else f"cache:{index}"
-        )
-        pairs.append(
-            {
-                "key": key,
-                "user": user,
-                "assistant": assistant,
-                "created_at": _serialize_timestamp(user.get("timestamp") or data.get("created_at")),
-            }
-        )
-        index += 2
-    return pairs
-
-
 def _history_payload(state, *, session_id: str, tenant_id: str) -> dict | None:
-    """Merge cached and durable session turns for the Admin read-only view."""
+    """Merge individual turns; durable chat stores user and answer separately."""
     cached = state.session_cache.get(session_id, tenant_id=tenant_id)
+    durable = state.control_plane.get_session_state(session_id, tenant_id=tenant_id)
     ledger_events = state.control_plane.list_session_events(session_id, tenant_id=tenant_id)
-    if cached is None and not ledger_events:
+    if cached is None and durable is None and not ledger_events:
         return None
 
-    pairs: dict[str, dict] = {}
-    for event in ledger_events:
-        pair = _event_pair(event)
-        if pair is not None:
-            pairs[pair["key"]] = pair
-    if cached is not None:
-        # Cache contains the latest canonical session state, including a turn
-        # that may not have reached the durable ledger yet.
-        for pair in _cache_pairs(session_id, cached):
-            pairs[pair["key"]] = pair
+    merged: dict[str, dict] = {}
 
-    ordered_pairs = sorted(
-        pairs.values(),
-        key=lambda pair: (
-            not isinstance(pair["user"].get("turn_idx"), int),
-            pair["user"].get("turn_idx", 0),
-            pair["created_at"],
-            pair["key"],
+    def add_turn(turn: dict, *, role: str, fallback: str, timestamp: object, **identity) -> None:
+        content = turn.get("content")
+        if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
+            return
+        index = turn.get("turn_idx")
+        key = f"turn:{role}:{index}" if isinstance(index, int) else fallback
+        merged[key] = (
+            merged.get(key, {})
+            | {
+                "id": key,
+                "role": role,
+                "content": content,
+                "timestamp": _serialize_timestamp(turn.get("timestamp") or timestamp),
+                "turn_idx": index,
+            }
+            | {key: value for key, value in identity.items() if value is not None}
+        )
+
+    for event in ledger_events:
+        payload = event.get("payload") or {}
+        pair = payload.get("turn_pair") or payload.get("turn_group")
+        if not isinstance(pair, dict):
+            continue
+        for role in ("user", "assistant"):
+            if isinstance(pair.get(role), dict):
+                add_turn(
+                    pair[role],
+                    role=role,
+                    fallback=f"event:{event.get('pair_id') or event['event_id']}:{role}",
+                    timestamp=event.get("created_at"),
+                    client_message_id=payload.get("client_message_id") if role == "user" else None,
+                    run_id=payload.get("run_id") if role == "assistant" else None,
+                    input_event_id=event["event_id"]
+                    if role == "user"
+                    else payload.get("input_event_id"),
+                )
+    # PostgreSQL is authoritative; Redis may still contain a stale snapshot.
+    snapshot = durable if durable is not None else cached
+    for index, turn in enumerate((snapshot or {}).get("turns") or []):
+        add_turn(
+            turn,
+            role=turn.get("role"),
+            fallback=f"snapshot:{index}",
+            timestamp=(snapshot or {}).get("created_at"),
+        )
+    turns = sorted(
+        merged.values(),
+        key=lambda turn: (
+            not isinstance(turn["turn_idx"], int),
+            turn["turn_idx"] if isinstance(turn["turn_idx"], int) else 0,
+            turn["timestamp"],
+            turn["id"],
         ),
     )
-    turns: list[dict] = []
-    for pair in ordered_pairs:
-        for role in ("user", "assistant"):
-            turn = pair[role]
-            turns.append(
-                {
-                    "role": role,
-                    "content": turn["content"],
-                    "timestamp": _serialize_timestamp(turn.get("timestamp") or pair["created_at"]),
-                    "turn_idx": turn.get("turn_idx"),
-                }
-            )
 
     first_ledger = ledger_events[0]["created_at"] if ledger_events else None
     return {
         "session_id": session_id,
-        "status": (cached or {}).get("status", "ARCHIVED"),
-        "created_at": _serialize_timestamp((cached or {}).get("created_at") or first_ledger),
+        "status": (snapshot or {}).get("status", "ARCHIVED"),
+        "created_at": _serialize_timestamp((snapshot or {}).get("created_at") or first_ledger),
         "last_active": _serialize_timestamp(
             turns[-1]["timestamp"]
             if turns
@@ -544,6 +540,37 @@ async def admin_chat_completions(
     from engram.api.routes.chat import chat_completions
 
     return chat_completions(req)
+
+
+@admin_router.post("/admin/api/chat/runs/{run_id}/cancel")
+async def admin_cancel_chat(request: Request, run_id: str):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.chat import cancel_chat_run
+
+    return cancel_chat_run(run_id)
+
+
+@admin_router.get("/admin/api/chat/runs/{run_id}")
+async def admin_chat_run(request: Request, run_id: str):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.chat import chat_run
+
+    return chat_run(run_id)
+
+
+@admin_router.get("/admin/api/sessions/{session_id}/chat-run")
+async def admin_session_chat_run(
+    request: Request,
+    session_id: str,
+    client_message_id: str | None = Query(default=None, min_length=1, max_length=128),
+):
+    verify_ui_auth(request)
+    _bind_default_tenant()
+    from engram.api.routes.chat import session_chat_run
+
+    return session_chat_run(session_id, client_message_id=client_message_id)
 
 
 @admin_router.get("/admin/api/kg/graph")

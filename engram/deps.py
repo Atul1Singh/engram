@@ -54,6 +54,8 @@ _state: AppState | None = None
 
 def build_state(cfg: EngramConfig | None = None) -> AppState:
     cfg = cfg or get_config()
+    from engram.tokens import require_tokenizer
+    require_tokenizer()
     control_plane = build_control_plane_store(cfg)
     fs = (
         None
@@ -101,6 +103,18 @@ def build_state(cfg: EngramConfig | None = None) -> AppState:
     return state
 
 
+def make_session_manager(state):
+    """One compaction policy shared by API, workers and benchmark callers."""
+    from engram.session.manager import SessionManager
+    return SessionManager(
+        state.session_cache,
+        session_config=state.cfg.session,
+        core_output_tokens=state.cfg.core_model.max_tokens,
+        session_ttl_minutes=state.cfg.session.timeout_minutes,
+        control_plane=state.control_plane,
+    )
+
+
 def get_state() -> AppState:
     global _state
     with _lock:
@@ -143,4 +157,6 @@ def make_orchestrator_context(state: AppState) -> OrchestratorContext:
         frontier=state.frontier,
         embed=state.embed,
         memory_repository=state.memory_repository,
+        session_cache=state.session_cache,
+        control_plane=state.control_plane,
     )

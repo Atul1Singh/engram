@@ -70,26 +70,55 @@ class ContextBuilder:
         assessment: EvidenceAssessment,
         budget: int,
     ) -> str:
-        blocks: list[str] = []
-        spent = 0
-        for evidence in assessment.verified_evidence:
-            block = _render_evidence(
-                evidence,
+        return "\n\n---\n\n".join(
+            _render_evidence(
+                row,
                 historical=plan.temporal_scope.kind.value == "history",
                 include_provenance=plan.requires_evidence,
             )
-            block_tokens = tok_mod.count_tokens(block)
-            remaining = budget - spent
-            if remaining <= 0:
-                break
-            if block_tokens > remaining:
-                truncated = _fit_to_tokens(block, remaining)
-                if truncated:
-                    blocks.append(truncated)
-                break
-            blocks.append(block)
-            spent += block_tokens
-        return "\n\n---\n\n".join(blocks)
+            for row in self.pack_evidence(plan, assessment.verified_evidence, budget=budget)
+        )
+
+    def pack_evidence(
+        self,
+        plan: RetrievalPlan,
+        rows: list[VerifiedEvidence],
+        *,
+        budget: int,
+    ) -> list[VerifiedEvidence]:
+        """Fit whole claims and connected path bundles, retaining IDs and qualifiers."""
+        selected: list[VerifiedEvidence] = []
+        remaining = set(range(len(rows)))
+        spent = 0
+        while remaining:
+            group = {min(remaining)}
+            bundles = set(rows[min(group)].bundle_ids)
+            while True:
+                connected = {
+                    i for i in remaining - group if bundles.intersection(rows[i].bundle_ids)
+                }
+                if not connected:
+                    break
+                group.update(connected)
+                for i in connected:
+                    bundles.update(rows[i].bundle_ids)
+            remaining.difference_update(group)
+            ordered = [rows[i] for i in sorted(group)]
+            cost = sum(
+                tok_mod.count_tokens(
+                    _render_evidence(
+                        row,
+                        historical=plan.temporal_scope.kind.value == "history",
+                        include_provenance=plan.requires_evidence,
+                    )
+                )
+                + tok_mod.count_tokens("\n\n---\n\n")
+                for row in ordered
+            )
+            if spent + cost <= budget:
+                selected.extend(ordered)
+                spent += cost
+        return selected
 
 
 def build_context(
@@ -145,6 +174,9 @@ def _render_evidence(
         )
     if evidence.asserted_at:
         lines.append(f"asserted_at: {_datetime_text(evidence.asserted_at)}")
+    metadata = (evidence.model_extra or {}).get("metadata") or {}
+    if isinstance(metadata, dict) and metadata.get("source_metadata"):
+        lines.append("source_context: " + _stringify(metadata["source_metadata"]))
     if evidence.claim_confidence is not None:
         lines.append(f"claim_confidence: {evidence.claim_confidence:.3f}")
     if evidence.retrieval_score is not None:

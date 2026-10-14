@@ -11,7 +11,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+from engram.storage.chat_runs import CHAT_RUNS_SQL
 from engram.storage.control_plane import ControlPlaneQueries
+from engram.storage.session_search import SESSION_SEARCH_INDEXES, SESSION_STATE_SQL
 from engram.tenancy import DEFAULT_TENANT_ID
 
 try:
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS consolidation_tasks (
     task_type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', priority INTEGER NOT NULL DEFAULT 5,
     scheduled_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TIMESTAMPTZ,
     completed_at TIMESTAMPTZ, retry_count INTEGER NOT NULL DEFAULT 0, error_message TEXT,
+    requested_generation BIGINT NOT NULL DEFAULT 1, processing_generation BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_pending_unique
@@ -110,6 +113,8 @@ CREATE TABLE IF NOT EXISTS workflow_dispatches (
 CREATE INDEX IF NOT EXISTS idx_workflow_dispatches_pending
     ON workflow_dispatches(status, available_at, created_at) WHERE status = 'PENDING';
 """
+SCHEMA_SQL += SESSION_STATE_SQL + ";" + ";\n".join(SESSION_SEARCH_INDEXES[:2]) + ";"
+SCHEMA_SQL += CHAT_RUNS_SQL
 
 
 def _sql(sql: str) -> str:
@@ -148,6 +153,50 @@ class _Connection:
         return _Cursor(cur)
 
 
+class _BufferedCursor:
+    """Materialize an autocommit result before returning its pool connection."""
+
+    def __init__(self, cursor: Any) -> None:
+        self.rowcount = cursor.rowcount
+        self._rows = list(cursor.fetchall()) if cursor.description else []
+        self._index = 0
+
+    def fetchone(self):
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    def fetchall(self):
+        rows = self._rows[self._index :]
+        self._index = len(self._rows)
+        return rows
+
+
+class _PooledConnection:
+    def __init__(self, store: Any, tenant_id: str | None = None) -> None:
+        self.store = store
+        self.tenant_id = tenant_id
+
+    def _execute(self, statement: str, params: Any, many: bool):
+        with self.store.transaction() as connection:
+            if self.tenant_id is not None:
+                connection.execute("SELECT set_config('app.tenant_id', ?, true)", (self.tenant_id,))
+            with connection.raw.cursor() as cursor:
+                if many:
+                    cursor.executemany(_sql(statement), params)
+                else:
+                    cursor.execute(_sql(statement), params or ())
+                return _BufferedCursor(cursor)
+
+    def execute(self, statement: str, params: Any = None):
+        return self._execute(statement, params, False)
+
+    def executemany(self, statement: str, params: Any):
+        return self._execute(statement, params, True)
+
+
 class PostgresStore(ControlPlaneQueries):
     """Production control plane backed exclusively by PostgreSQL."""
 
@@ -160,6 +209,7 @@ class PostgresStore(ControlPlaneQueries):
         code_ingest_task_queue: str = "engram-code-ingest",
         projection_task_queue: str = "engram-projection",
         consolidation_task_queue: str = "engram-consolidation",
+        overview_debounce_seconds: int = 30,
     ) -> None:
         if ConnectionPool is None:
             raise RuntimeError("Postgres control plane requires psycopg[binary,pool]")
@@ -168,11 +218,13 @@ class PostgresStore(ControlPlaneQueries):
         self.code_ingest_task_queue = code_ingest_task_queue
         self.projection_task_queue = projection_task_queue
         self.consolidation_task_queue = consolidation_task_queue
+        self.overview_debounce_seconds = max(0, int(overview_debounce_seconds))
         self._tls = threading.local()
         self._pool = ConnectionPool(
             conninfo=dsn,
             min_size=1,
             max_size=12,
+            timeout=5.0,
             kwargs={"autocommit": True, "row_factory": dict_row},
             open=True,
         )
@@ -181,27 +233,29 @@ class PostgresStore(ControlPlaneQueries):
                 cur.execute(SCHEMA_SQL)
 
     def close(self) -> None:
-        raw = getattr(self._tls, "conn", None)
-        if raw is not None and not raw.closed:
-            raw.close()
-        self._tls.conn = None
         self._pool.close()
 
-    def get_conn(self) -> _Connection:  # type: ignore[override]
+    def get_conn(self) -> _Connection | _PooledConnection:  # type: ignore[override]
         raw = getattr(self._tls, "conn", None)
-        if raw is None or raw.closed:
-            raw = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
-            self._tls.conn = raw
-        return _Connection(raw)
+        return _Connection(raw) if raw is not None else _PooledConnection(self)
+
+    def tenant_connection(self, tenant_id: str) -> _PooledConnection:
+        return _PooledConnection(self, tenant_id)
 
     @contextmanager
     def transaction(self) -> Iterator[_Connection]:  # type: ignore[override]
         raw = getattr(self._tls, "conn", None)
-        if raw is None or raw.closed:
-            raw = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
+        if raw is not None:
+            with raw.transaction():
+                yield _Connection(raw)
+            return
+        with self._pool.connection() as raw:
             self._tls.conn = raw
-        with raw.transaction():
-            yield _Connection(raw)
+            try:
+                with raw.transaction():
+                    yield _Connection(raw)
+            finally:
+                self._tls.conn = None
 
     def record_event(
         self,
@@ -218,9 +272,7 @@ class PostgresStore(ControlPlaneQueries):
         normalized_status = str(initial_status).upper()
         if normalized_status not in {"RECEIVED", "COMPLETE"}:
             raise ValueError(f"unsupported initial event status: {initial_status!r}")
-        processed_at = (
-            datetime.now(timezone.utc) if normalized_status == "COMPLETE" else None
-        )
+        processed_at = datetime.now(timezone.utc) if normalized_status == "COMPLETE" else None
         with self.transaction() as conn:
             row = conn.execute(
                 "INSERT INTO events (event_id, pair_id, tenant_id, session_id, source, "
@@ -267,6 +319,62 @@ class PostgresStore(ControlPlaneQueries):
             generation = self._next_dispatch_generation_in_tx(conn, "INGEST", event_id)
             self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=generation)
         return self.get_event(event_id, tenant_id=tenant_id)
+
+    def retry_recovered_provider_events(
+        self, *, tenant_id: str, healthy_at: datetime, limit: int = 200
+    ) -> int:
+        """One audited generation after a fresh provider success, tenant scoped.
+
+        Unknown/permanent errors remain terminal. The durable dispatch marker
+        prevents a second automatic recovery even after another failed run or
+        after audit-log retention. Status, dispatch and audit commit together.
+        """
+        now = datetime.now(timezone.utc)
+        if healthy_at.tzinfo is None or not 0 <= (now - healthy_at).total_seconds() <= 300:
+            return 0
+        if limit <= 0:
+            return 0
+        policy = "provider-recovery-v1"
+        # Temporal includes the original exception class at the beginning of
+        # ApplicationError text. Never infer retryability from a random '503'
+        # inside a validation message or source content.
+        transient = r"^(APITimeoutError|APIConnectionError|RateLimitError|InternalServerError|CircuitOpenError):"
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT e.event_id, e.error_message FROM events e "
+                "WHERE e.tenant_id = ? AND e.status = 'FAILED' AND e.event_type = 'INGEST' "
+                "AND e.processed_at <= ? AND e.processed_at <= CURRENT_TIMESTAMP - INTERVAL '30 seconds' "
+                "AND e.error_message ~ ? "
+                "AND NOT EXISTS (SELECT 1 FROM workflow_dispatches d WHERE d.tenant_id=e.tenant_id "
+                "AND d.aggregate_id=e.event_id AND d.workflow_type='INGEST' "
+                "AND (d.status NOT IN ('DEAD','COMPLETE') OR d.payload->>'recovery_policy' = ?)) "
+                "ORDER BY e.processed_at, e.event_id FOR UPDATE OF e SKIP LOCKED LIMIT ?",
+                (tenant_id, healthy_at, transient, policy, min(limit, 200)),
+            ).fetchall()
+            for row in rows:
+                event_id = str(row["event_id"])
+                generation = self._next_dispatch_generation_in_tx(conn, "INGEST", event_id)
+                details = {
+                    "recovery_policy": policy,
+                    "generation": generation,
+                    "provider_success_at": healthy_at.isoformat(),
+                    "previous_error_type": str(row["error_message"]).split(":", 1)[0],
+                }
+                conn.execute(
+                    "UPDATE events SET status='RECEIVED', error_message=NULL, processed_at=NULL, "
+                    "retry_count=retry_count+1 WHERE event_id=? AND tenant_id=? AND status='FAILED'",
+                    (event_id, tenant_id),
+                )
+                self._enqueue_dispatch_in_tx(
+                    conn, "INGEST", event_id, tenant_id, generation=generation, payload=details
+                )
+                conn.execute(
+                    "INSERT INTO audit_log (audit_id,tenant_id,actor,action,target,details) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (f"aud-{uuid.uuid4().hex}", tenant_id, "provider-reconciliation",
+                     "ingest.provider_recovery", event_id, json.dumps(details)),
+                )
+            return len(rows)
 
     def requeue_event(
         self,
@@ -468,6 +576,7 @@ class PostgresStore(ControlPlaneQueries):
         task_type: str,
         priority: int = 5,
         tenant_id: str = DEFAULT_TENANT_ID,
+        mark_dirty: bool = False,
     ) -> str | None:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
         with self.transaction() as conn:
@@ -479,9 +588,41 @@ class PostgresStore(ControlPlaneQueries):
                 (task_id, tenant_id, node_id, task_type, priority),
             ).fetchone()
             if not row:
+                if mark_dirty:
+                    conn.execute(
+                        "UPDATE consolidation_tasks SET requested_generation = requested_generation + 1 "
+                        "WHERE tenant_id = ? AND node_id = ? AND task_type = ? "
+                        "AND status IN ('PENDING', 'PROCESSING')",
+                        (tenant_id, node_id, task_type),
+                    )
                 return None
             self._enqueue_dispatch_in_tx(conn, "CONSOLIDATION", task_id, tenant_id)
             return task_id
+
+    def finish_consolidation_task(self, task_id: str, processed_generation: int) -> str | None:
+        """Complete a generation and durably hand off changes arriving during its run."""
+        with self.transaction() as conn:
+            task = conn.execute(
+                "SELECT * FROM consolidation_tasks WHERE task_id = ? FOR UPDATE", (task_id,)
+            ).fetchone()
+            if task is None or task["status"] == "COMPLETE":
+                return None
+            if task["status"] != "PROCESSING":
+                raise ValueError("only a processing consolidation task can complete")
+            conn.execute(
+                "UPDATE consolidation_tasks SET status = 'COMPLETE', "
+                "completed_at = CURRENT_TIMESTAMP, error_message = NULL WHERE task_id = ?",
+                (task_id,),
+            )
+            self.mark_aggregate_dispatches_complete("CONSOLIDATION", task_id)
+            if task["requested_generation"] > processed_generation:
+                return self.enqueue_task(
+                    node_id=task["node_id"],
+                    task_type=task["task_type"],
+                    priority=task["priority"],
+                    tenant_id=task["tenant_id"],
+                )
+        return None
 
     def claim_dispatches(
         self,

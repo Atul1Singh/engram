@@ -1,10 +1,10 @@
 from pathlib import Path
 
-from engram.storage.sqlite import SqliteStore
+from tests.postgres_support import PostgresTestStore
 
 
 def test_record_event_is_idempotent(tmp_path: Path):
-    store = SqliteStore(tmp_path / "ev.db")
+    store = PostgresTestStore()
     eid1, is_new1 = store.record_event(
         pair_id="pair-1",
         session_id="sess-a",
@@ -25,7 +25,7 @@ def test_record_event_is_idempotent(tmp_path: Path):
 
 
 def test_record_event_idempotency_is_tenant_scoped(tmp_path: Path):
-    store = SqliteStore(tmp_path / "ev.db")
+    store = PostgresTestStore()
     eid_a, is_new_a = store.record_event(
         pair_id="same-session-turns",
         session_id="shared-session",
@@ -60,7 +60,7 @@ def test_record_event_idempotency_is_tenant_scoped(tmp_path: Path):
 
 
 def test_event_lifecycle(tmp_path: Path):
-    store = SqliteStore(tmp_path / "ev.db")
+    store = PostgresTestStore()
     eid, _ = store.record_event(
         pair_id="pair-2",
         session_id="sess-a",
@@ -81,7 +81,7 @@ def test_event_lifecycle(tmp_path: Path):
 
 
 def test_claim_pending_events_is_atomic_in_store(tmp_path: Path):
-    store = SqliteStore(tmp_path / "ev.db")
+    store = PostgresTestStore()
     for idx in range(2):
         store.record_event(
             pair_id=f"pair-{idx}",
@@ -97,7 +97,7 @@ def test_claim_pending_events_is_atomic_in_store(tmp_path: Path):
 
 
 def test_enqueue_task_is_deduped(tmp_path: Path):
-    store = SqliteStore(tmp_path / "cons.db")
+    store = PostgresTestStore()
     t1 = store.enqueue_task(node_id="mem://user/x", task_type="CONSOLIDATE_OVERVIEW")
     t2 = store.enqueue_task(node_id="mem://user/x", task_type="CONSOLIDATE_OVERVIEW")
     assert t1 is not None
@@ -106,14 +106,16 @@ def test_enqueue_task_is_deduped(tmp_path: Path):
 
 
 def test_extraction_roundtrip(tmp_path: Path):
-    store = SqliteStore(tmp_path / "ev.db")
+    store = PostgresTestStore()
     eid, _ = store.record_event(
         pair_id="p", session_id="s", source="client", event_type="INGEST", payload={}
     )
     store.save_extraction(
         eid,
         resolved_text="Alice works at Meta.",
-        triplets=[{"subject": "Alice", "relation": "works_at", "object": "Meta", "confidence": 0.9}],
+        triplets=[
+            {"subject": "Alice", "relation": "works_at", "object": "Meta", "confidence": 0.9}
+        ],
         l0_abstract="Alice works at Meta.",
     )
     got = store.get_extraction(eid)

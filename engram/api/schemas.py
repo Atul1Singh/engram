@@ -113,6 +113,7 @@ class ChatCompletionMessage(BaseModel):
 class ChatCompletionRequest(BaseModel):
     messages: list[ChatCompletionMessage] = Field(..., min_length=1)
     session_id: str | None = Field(default=None, max_length=MAX_ID_LENGTH)
+    client_message_id: str | None = Field(default=None, min_length=1, max_length=MAX_ID_LENGTH)
     stream: bool = False
     session_context: str | None = Field(default=None, max_length=MAX_SESSION_CONTEXT_LENGTH)
     max_depth: str | None = Field(default=None, pattern=r"^L[0-4]$|^SESSION$")
@@ -125,6 +126,8 @@ class ChatCompletionRequest(BaseModel):
             raise ValueError("messages must contain at least one user message")
         if v[-1].role != "user":
             raise ValueError("last message must be from user")
+        if not v[-1].content.strip() or len(v[-1].content) > MAX_QUERY_LENGTH:
+            raise ValueError(f"last user message must contain 1-{MAX_QUERY_LENGTH} characters")
         return v
 
     @field_validator("session_id")
@@ -140,6 +143,8 @@ class ChatCompletionRequest(BaseModel):
 class ChatCompletionResponse(BaseModel):
     answer: str
     session_id: str
+    run_id: str | None = None
+    input_event_id: str | None = None
     retrieval_metadata: dict[str, Any]
     answerability: str
     sources: list[dict[str, Any]] = Field(default_factory=list)

@@ -18,6 +18,14 @@ from prometheus_client import (
 
 REGISTRY = CollectorRegistry()
 
+session_compaction_outcomes = Counter("engram_session_compaction_total",
+    "Session compaction outcomes.", ["outcome"], registry=REGISTRY)
+session_compaction_tokens = Histogram("engram_session_compaction_context_tokens",
+    "Active session tokens before and after compaction.", ["phase"],
+    buckets=(1000, 6000, 16000, 32000, 64000, 128000), registry=REGISTRY)
+session_compaction_latency = Histogram("engram_session_compaction_seconds",
+    "Session compaction duration including summary generation.", registry=REGISTRY)
+
 # Query / ingest pipeline latencies
 query_latency = Histogram(
     "engram_query_latency_seconds",

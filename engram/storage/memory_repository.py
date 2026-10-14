@@ -111,6 +111,10 @@ class MemoryNotFoundError(MemoryRepositoryError, LookupError):
     """Raised when a tenant-scoped memory cannot be found."""
 
 
+class StaleOverviewError(MemoryRepositoryError):
+    """A derived view's input changed before publication."""
+
+
 class InvalidClaimError(MemoryRepositoryError, ValueError):
     """Raised when a typed claim violates the canonical object contract."""
 
@@ -938,6 +942,10 @@ class MemoryRepository:
         with self.store.transaction() as conn:
             for statement in schema_statements():
                 conn.execute(statement)
+            from engram.storage.overview_schema import OVERVIEW_SCHEMA
+
+            for statement in OVERVIEW_SCHEMA:
+                conn.execute(statement)
 
     initialize_schema = ensure_schema
 
@@ -961,13 +969,27 @@ class MemoryRepository:
     def _transaction(self, tenant_id: str) -> Iterator[Any]:
         with self.store.transaction() as conn:
             self._set_tenant_context(conn, tenant_id, local=True)
+            if not isinstance(self.store, _BoundTransactionStore):
+                conn.execute(
+                    "SELECT set_config('app.consolidation_task_queue', ?, true)",
+                    (getattr(self.store, "consolidation_task_queue", "engram-consolidation"),),
+                )
+                conn.execute(
+                    "SELECT set_config('app.overview_debounce_seconds', ?, true)",
+                    (str(getattr(self.store, "overview_debounce_seconds", 30)),),
+                )
             yield conn
 
     def _tenant_connection(self, tenant_id: str) -> Any:
         """Prepare an autocommit read connection for canonical RLS checks."""
 
+        factory = getattr(self.store, "tenant_connection", None)
+        if callable(factory):
+            return factory(tenant_id)
         conn = self.store.get_conn()
-        self._set_tenant_context(conn, tenant_id, local=False)
+        self._set_tenant_context(
+            conn, tenant_id, local=isinstance(self.store, _BoundTransactionStore)
+        )
         return conn
 
     def _tenant(self, tenant_id: str | None) -> str:
@@ -1535,8 +1557,10 @@ class MemoryRepository:
                 session_id = event_row.get("session_id")
                 normalized = normalize_alias(clean_name)
                 parts = normalized.split()
-                if not session_id or not parts or any(
-                    not part.replace("-", "").isalnum() for part in parts
+                if (
+                    not session_id
+                    or not parts
+                    or any(not part.replace("-", "").isalnum() for part in parts)
                 ):
                     return []
                 if len(parts) == 1:
@@ -1622,11 +1646,9 @@ class MemoryRepository:
                 current_normalized = normalize_alias(current_name)
                 display_tokens = display_normalized.split()
                 current_tokens = current_normalized.split()
-                improves_spelling = (
-                    display_normalized == current_normalized
-                    and sum(1 for token in display_name.split() if token[:1].isupper())
-                    > sum(1 for token in current_name.split() if token[:1].isupper())
-                )
+                improves_spelling = display_normalized == current_normalized and sum(
+                    1 for token in display_name.split() if token[:1].isupper()
+                ) > sum(1 for token in current_name.split() if token[:1].isupper())
                 expands_short_name = (
                     len(current_tokens) == 1
                     and len(display_tokens) == 2
@@ -1809,6 +1831,10 @@ class MemoryRepository:
                         "raw_predicate": str(raw_predicate),
                         "predicate_policy_version": policy_version,
                         "source": "canonical-conversation",
+                        "source_metadata": triplet.get("source_metadata") or {},
+                        "source_turn_idx": user_turn.get("turn_idx", 0)
+                        if isinstance(user_turn, Mapping)
+                        else 0,
                     },
                     claim_id=claim_id,
                     tenant_id=tenant,
@@ -1827,14 +1853,24 @@ class MemoryRepository:
                     and item.normalized_object_hash != claim.normalized_object_hash
                 ]
                 if conflicting and cardinality == "SINGLE":
-                    for previous in conflicting:
-                        claim = bound.supersede_claim(
-                            previous.id,
-                            claim.id,
-                            tenant_id=tenant,
-                            replacement_status="ACTIVE",
-                            emit_projection=False,
-                        )
+                    newest = max(
+                        [claim, *conflicting],
+                        key=lambda item: (
+                            item.asserted_at,
+                            int(item.metadata.get("source_turn_idx") or 0),
+                            str(item.id),
+                        ),
+                    )
+                    for previous in [claim, *conflicting]:
+                        if previous.id != newest.id:
+                            bound.supersede_claim(
+                                previous.id,
+                                newest.id,
+                                tenant_id=tenant,
+                                replacement_status="ACTIVE",
+                                emit_projection=False,
+                            )
+                    claim = bound.get_claim(claim.id, tenant_id=tenant)
                 elif conflicting and conflict_policy == "FLAG":
                     conflict_row = conn.execute(
                         "UPDATE memory_claims SET status = 'CONFLICTING', "
@@ -1858,6 +1894,7 @@ class MemoryRepository:
                     metadata={
                         "predicate_policy_version": policy_version,
                         "raw_predicate": str(raw_predicate),
+                        "source_metadata": triplet.get("source_metadata") or {},
                     },
                     idempotency_key=f"{event_key}:claim:{index}",
                     tenant_id=tenant,
@@ -1943,6 +1980,14 @@ class MemoryRepository:
                     tenant_id=tenant,
                 )
 
+            ancestors = conn.execute(
+                "WITH RECURSIVE ancestors(id) AS (SELECT unnest(CAST(? AS uuid[])) UNION "
+                "SELECT h.parent_id FROM memory_hierarchy h JOIN ancestors a ON h.child_id=a.id "
+                "WHERE h.tenant_id=?) SELECT n.* FROM memory_nodes n JOIN ancestors a ON a.id=n.id "
+                "WHERE n.tenant_id=?",
+                (list(affected_nodes), tenant, tenant),
+            ).fetchall()
+            affected_nodes.update({row["id"]: _node_from_row(row) for row in ancestors})
             for node_id in sorted(affected_nodes, key=str):
                 node = bound._require_node(conn, tenant, node_id)
                 dispatch = bound._enqueue_dispatch_in_tx(
@@ -2429,9 +2474,12 @@ class MemoryRepository:
                 raise MemoryRepositoryError("version insert returned no row")
             version = _version_from_row(row)
             updated = conn.execute(
-                "UPDATE memory_nodes SET current_version_id = ?, revision = revision + 1, "
+                "UPDATE memory_nodes SET current_version_id = CASE WHEN EXISTS ("
+                "SELECT 1 FROM memory_versions v WHERE v.tenant_id = memory_nodes.tenant_id "
+                "AND v.id = memory_nodes.current_version_id AND v.asserted_at > ?) "
+                "THEN current_version_id ELSE ? END, revision = revision + 1, "
                 "updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND id = ? RETURNING *",
-                (version.id, tenant, memory_id),
+                (version.asserted_at, version.id, tenant, memory_id),
             ).fetchone()
             if updated is None:
                 raise MemoryNotFoundError(f"memory {memory_id} disappeared while appending version")
@@ -3493,19 +3541,29 @@ class MemoryRepository:
         overview_id: uuid.UUID | None = None,
         generated_at: datetime | None = None,
         tenant_id: str | None = None,
+        expected_revision: int | None = None,
+        dependencies: Sequence[Mapping[str, Any]] = (),
     ) -> MemoryOverview:
         tenant = self._tenant(tenant_id)
         if input_revision <= 0:
             raise ValueError("input_revision must be positive")
         with self._transaction(tenant) as conn:
-            self._require_node(conn, tenant, scope_id)
+            scope = self._require_node(conn, tenant, scope_id, lock=True)
+            if expected_revision is not None and (
+                scope.revision != expected_revision or scope.status != "ACTIVE"
+            ):
+                raise StaleOverviewError("overview inputs changed during generation")
+            for dependency in dependencies:
+                source = self._require_node(conn, tenant, _uuid(dependency["memory_id"]))
+                if source.revision != int(dependency["revision"]) or source.status != "ACTIVE":
+                    raise StaleOverviewError("overview source revision or status changed")
+                if dependency.get("version_id") and str(source.current_version_id) != str(dependency["version_id"]):
+                    raise StaleOverviewError("overview source version changed")
             row = conn.execute(
                 "INSERT INTO memory_overviews "
                 "(id, tenant_id, scope_id, content, input_revision, model_metadata, generated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (tenant_id, scope_id, input_revision) DO UPDATE SET "
-                "content = EXCLUDED.content, model_metadata = EXCLUDED.model_metadata, "
-                "generated_at = EXCLUDED.generated_at RETURNING *",
+                "ON CONFLICT (tenant_id, scope_id, input_revision) DO NOTHING RETURNING *",
                 (
                     overview_id or uuid.uuid4(),
                     tenant,
@@ -3517,7 +3575,25 @@ class MemoryRepository:
                 ),
             ).fetchone()
             if row is None:
-                raise MemoryRepositoryError("overview upsert returned no row")
+                row = conn.execute(
+                    "SELECT * FROM memory_overviews WHERE tenant_id = ? AND scope_id = ? AND input_revision = ?",
+                    (tenant, scope_id, input_revision),
+                ).fetchone()
+                if row is None:
+                    raise MemoryRepositoryError("overview publication returned no row")
+                return _overview_from_row(row)
+            for dependency in dependencies:
+                conn.execute(
+                    "INSERT INTO memory_overview_dependencies(tenant_id, overview_id, memory_id, input_revision, version_id) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    (
+                        tenant,
+                        row["id"],
+                        dependency["memory_id"],
+                        dependency["revision"],
+                        dependency.get("version_id"),
+                    ),
+                )
             return _overview_from_row(row)
 
     def get_overview(
@@ -3528,7 +3604,19 @@ class MemoryRepository:
         require_current: bool = False,
     ) -> MemoryOverview | None:
         tenant = self._tenant(tenant_id)
-        current_clause = " AND o.input_revision = n.revision" if require_current else ""
+        current_clause = (
+            (
+                " AND o.input_revision = n.revision AND n.status = 'ACTIVE' "
+                "AND o.model_metadata->>'schema' = 'canonical-overview-v3'"
+                " AND NOT EXISTS (SELECT 1 FROM memory_overview_dependencies d "
+                "LEFT JOIN memory_nodes source ON source.tenant_id=d.tenant_id AND source.id=d.memory_id "
+                "WHERE d.tenant_id=o.tenant_id AND d.overview_id=o.id AND "
+                "(source.id IS NULL OR source.status <> 'ACTIVE' OR source.revision <> d.input_revision "
+                "OR (d.version_id IS NOT NULL AND source.current_version_id IS DISTINCT FROM d.version_id)))"
+            )
+            if require_current
+            else ""
+        )
         row = (
             self._tenant_connection(tenant)
             .execute(
@@ -3986,6 +4074,40 @@ class MemoryRepository:
             raise MemoryRepositoryError("workflow projection dispatch insert returned no row")
         return _dispatch_from_row(row)
 
+    def repair_projection_dispatches(self, *, tenant_id: str, limit: int = 200) -> int:
+        """Bounded repair for revisions never scheduled by a canonical writer.
+
+        Failed dispatches remain visible to normal retry/dead-letter handling.
+        This does not silently replace failed work or weaken graph verification.
+        """
+        tenant = self._tenant(tenant_id)
+        with self._transaction(tenant) as conn:
+            rows = conn.execute(
+                "SELECT * FROM ("
+                "SELECT 'MEMORY' AS kind,n.id,n.revision,NULL::uuid AS subject_id,"
+                "NULL::uuid AS object_entity_id,NULL::text AS predicate FROM memory_nodes n "
+                "WHERE n.tenant_id=? AND n.status IN ('ACTIVE','HISTORICAL') AND NOT EXISTS "
+                "(SELECT 1 FROM workflow_dispatches d WHERE d.tenant_id=n.tenant_id "
+                "AND d.workflow_type='PROJECTION' AND d.payload->>'memory_id'=n.id::text "
+                "AND d.aggregate_revision>=n.revision) UNION ALL "
+                "SELECT 'CLAIM',c.id,n.revision,c.subject_id,c.object_entity_id,c.predicate "
+                "FROM memory_claims c JOIN memory_nodes n ON n.id=c.subject_id AND n.tenant_id=c.tenant_id "
+                "WHERE c.tenant_id=? AND c.object_entity_id IS NOT NULL "
+                "AND n.status IN ('ACTIVE','HISTORICAL') AND NOT EXISTS "
+                "(SELECT 1 FROM workflow_dispatches d WHERE d.tenant_id=c.tenant_id "
+                "AND d.workflow_type='PROJECTION' AND d.payload->>'claim_id'=c.id::text "
+                "AND d.aggregate_revision>=n.revision)) targets ORDER BY kind,id LIMIT ?",
+                (tenant, tenant, min(200, max(1, limit))),
+            ).fetchall()
+            for row in rows:
+                payload = ({"memory_id": str(row["id"])} if row["kind"] == "MEMORY" else
+                           {"claim_id": str(row["id"]), "subject_memory_id": str(row["subject_id"]),
+                            "object_memory_id": str(row["object_entity_id"]), "predicate": row["predicate"]})
+                self._enqueue_dispatch_in_tx(conn, tenant_id=tenant, aggregate_type=row["kind"],
+                    aggregate_id=str(row["id"]), operation="UPSERT_NODE" if row["kind"] == "MEMORY" else "UPSERT_CLAIM",
+                    revision=row["revision"], payload=payload)
+        return len(rows)
+
     def enqueue_projection(
         self,
         *,
@@ -4181,15 +4303,7 @@ class MemoryRepository:
                 (tenant, node.id),
             ).fetchall()
         ]
-        overview_clause = " AND o.input_revision = n.revision" if require_current_overview else ""
-        overview_row = conn.execute(
-            "SELECT o.* FROM memory_overviews o "
-            "JOIN memory_nodes n ON n.tenant_id = o.tenant_id AND n.id = o.scope_id "
-            "WHERE o.tenant_id = ? AND o.scope_id = ?"
-            + overview_clause
-            + " ORDER BY o.input_revision DESC LIMIT 1",
-            (tenant, node.id),
-        ).fetchone()
+        overview = self.get_overview(node.id, tenant_id=tenant, require_current=require_current_overview)
         return MemoryState(
             node=node,
             current_version=_version_from_row(version_row) if version_row is not None else None,
@@ -4198,7 +4312,7 @@ class MemoryRepository:
             evidence=tuple(evidence),
             parents=tuple(parents),
             children=tuple(children),
-            overview=_overview_from_row(overview_row) if overview_row is not None else None,
+            overview=overview,
         )
 
     get_state = get_current_state
@@ -4245,6 +4359,41 @@ class MemoryRepository:
             if snapshot is not None:
                 snapshots.append(snapshot)
         return snapshots
+
+    def search_session_summaries(
+        self,
+        search_query: str,
+        *,
+        tenant_id: str,
+        exclude_session_id: str | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Find session IDs from current summaries; originals supply evidence."""
+        if not search_query:
+            return []
+        rows = (
+            self._tenant_connection(self._tenant(tenant_id))
+            .execute(
+                "SELECT n.metadata->>'source_session_id' AS session_id "
+                "FROM memory_nodes n JOIN memory_versions v "
+                "ON v.tenant_id = n.tenant_id AND v.id = n.current_version_id "
+                "WHERE n.tenant_id = ? AND n.memory_type = 'SESSION_SUMMARY' "
+                "AND n.status = 'ACTIVE' "
+                "AND n.metadata->>'source_session_id' IS NOT NULL "
+                "AND (CAST(? AS TEXT) IS NULL OR n.metadata->>'source_session_id' <> ?) "
+                "AND to_tsvector('simple', v.body) @@ to_tsquery('simple', ?) "
+                "ORDER BY v.asserted_at DESC, n.id LIMIT ?",
+                (
+                    tenant_id,
+                    exclude_session_id,
+                    exclude_session_id,
+                    search_query,
+                    max(1, min(limit, 30)),
+                ),
+            )
+            .fetchall()
+        )
+        return [dict(row) for row in rows]
 
     def get_neighbor_states(
         self,

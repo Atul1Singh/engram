@@ -272,9 +272,17 @@ def _call_gate(
 
 
 def _call_extract(
-    ctx: IngestContext, turn_pair: dict[str, str], *, session_context: str | None
+    ctx: IngestContext, turn_pair: dict[str, str], *, session_context: str | None,
+    source_context: dict | None = None,
 ) -> dict:
     prompt = prompts.render("extract", turn_pair=turn_pair, session_context=session_context)
+    if source_context is not None:
+        import json
+        prompt += ("\nFor EVERY triplet include source_span={role:user|assistant,quote:EXACT original text,start:zero-based character offset}. "
+                   "Use the source timestamp to interpret relative dates, not the current date. "
+                   "Preserve occurrence time separately from assertion/validity time. "
+                   "Do not infer new facts from an assistant response or from preceding context alone. "
+                   "Original source metadata:\n" + json.dumps(source_context, ensure_ascii=False, default=str))
     result = ctx.core.complete(
         system_prompt=prompt,
         user_prompt="Respond with a JSON object matching the schema.",
@@ -285,6 +293,9 @@ def _call_extract(
     out.setdefault("resolved_text", turn_pair["assistant"])
     out.setdefault("triplets", [])
     out.setdefault("l0_abstract", turn_pair["assistant"][:200])
+    if source_context is not None:
+        from engram.ingest.provenance import validate_extraction
+        out = validate_extraction(out, source_context)
     return out
 
 

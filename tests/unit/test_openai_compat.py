@@ -15,13 +15,17 @@ from engram.models.providers import (
     build_core_provider,
     build_frontier_provider,
 )
+from engram.models.request_context import model_request_session, opencode_headers
 
 
-def test_build_core_defaults_to_ollama_cloud_adapter():
-    cfg = CoreModelConfig(provider="ollama_cloud", api_key="x")
+def test_build_core_defaults_to_muse_spark_responses_adapter():
+    cfg = CoreModelConfig(api_key="x")
     p = build_core_provider(cfg)
-    from engram.models.providers.ollama_cloud import OllamaCloudCoreProvider
-    assert isinstance(p, OllamaCloudCoreProvider)
+    from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
+
+    assert isinstance(p, OpenAIResponsesCoreProvider)
+    assert p.cfg.model_path == "muse-spark-1.3-contributor"
+    assert p.cfg.api_base == "https://opencode.ai/zen/go/v1"
 
 
 @pytest.mark.parametrize("provider", list(_OPENAI_COMPAT_BASES.keys()))
@@ -33,13 +37,14 @@ def test_build_core_accepts_all_openai_compat_providers(provider: str):
     )
     p = build_core_provider(cfg)
     from engram.models.providers.openai_compat import OpenAICompatCoreProvider
+
     assert isinstance(p, OpenAICompatCoreProvider)
 
 
 def test_build_core_rejects_unknown_provider():
     # The Literal prevents this at the Pydantic layer, but the factory
     # should also gate by string name.
-    cfg = CoreModelConfig(provider="ollama_cloud", api_key="x")
+    cfg = CoreModelConfig(provider="openai_responses", api_key="x")
     cfg.provider = "lolcats"  # type: ignore[assignment]
     with pytest.raises(NotImplementedError):
         build_core_provider(cfg)
@@ -54,41 +59,77 @@ def test_build_core_accepts_local_provider_without_loading_model():
     assert p._model is None
 
 
-def test_build_core_accepts_ollama_cloud_provider(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("OLLAMA_API_KEY", "ollama-test-key")
-    cfg = CoreModelConfig(provider="ollama_cloud", model_path="kimi-k2.7-code:cloud")
+def test_build_core_works_for_openai_responses():
+    cfg = CoreModelConfig(
+        provider="openai_responses",
+        api_key="sk-test",
+        api_base="https://example.test/v1",
+        model_path="muse-spark-1.3-contributor",
+    )
     p = build_core_provider(cfg)
-    from engram.models.providers.ollama_cloud import OllamaCloudCoreProvider
+    from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
 
-    assert isinstance(p, OllamaCloudCoreProvider)
-    assert p.cfg.api_base == "https://ollama.com/api"
-    assert p.cfg.api_key == "ollama-test-key"
+    assert isinstance(p, OpenAIResponsesCoreProvider)
 
 
-def test_ollama_cloud_core_complete_returns_parsed_json():
-    from engram.models.providers.ollama_cloud import OllamaCloudCoreProvider
+def test_openai_responses_core_returns_parsed_json():
+    from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
 
     cfg = CoreModelConfig(
-        provider="ollama_cloud",
-        api_base="https://ollama.com/api",
-        api_key="ollama-test-key",
-        model_path="kimi-k2.7-code:cloud",
+        provider="openai_responses",
+        api_key="sk-test",
+        api_base="https://example.test/v1",
+        model_path="muse-spark-1.3-contributor",
+        temperature=1.0,
     )
-    provider = OllamaCloudCoreProvider(cfg)
-    provider._post_chat = MagicMock(return_value={
-        "message": {"content": json.dumps({"store": True, "reason": "fact"})},
-        "prompt_eval_count": 7,
-        "eval_count": 5,
-    })
+    provider = OpenAIResponsesCoreProvider(cfg)
+    response = MagicMock()
+    response.output_text = json.dumps({"store": True, "reason": "durable fact"})
+    response.usage = MagicMock(input_tokens=12, output_tokens=7)
+    provider._client.responses.create = MagicMock(return_value=response)
 
-    result = provider.complete(system_prompt="[GATE] ...", user_prompt="...")
+    result = provider.complete(system_prompt="system", user_prompt="input")
 
-    assert result.output == {"store": True, "reason": "fact"}
-    assert result.tokens_in == 7
-    assert result.tokens_out == 5
-    payload = provider._post_chat.call_args.args[0]
-    assert payload["model"] == "kimi-k2.7-code:cloud"
-    assert payload["format"] == "json"
+    assert result.output == {"store": True, "reason": "durable fact"}
+    assert result.tokens_in == 12
+    assert result.tokens_out == 7
+    call = provider._client.responses.create.call_args
+    assert call.kwargs["model"] == "muse-spark-1.3-contributor"
+    assert call.kwargs["temperature"] == 1.0
+
+
+def test_openai_responses_core_sends_opencode_session_header():
+    from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
+
+    provider = OpenAIResponsesCoreProvider(
+        CoreModelConfig(
+            provider="openai_responses",
+            api_key="sk-test",
+            api_base="https://opencode.ai/zen/go/v1",
+            model_path="muse-spark-1.3-contributor",
+            temperature=1.0,
+        )
+    )
+    response = MagicMock()
+    response.output_text = json.dumps({"store": True, "reason": "durable fact"})
+    response.usage = MagicMock(input_tokens=12, output_tokens=7)
+    provider._client.responses.create = MagicMock(return_value=response)
+
+    with model_request_session("sess-chat-1"):
+        provider.complete(system_prompt="system", user_prompt="input")
+
+    assert provider._client.responses.create.call_args.kwargs["extra_headers"] == {
+        "User-Agent": "engram/0.1.0",
+        "x-opencode-session": "sess-chat-1",
+    }
+
+
+def test_opencode_session_header_hashes_non_header_safe_work_ids():
+    with model_request_session("mem://user/entities/alice"):
+        headers = opencode_headers("https://opencode.ai/zen/go/v1")
+
+    assert headers["x-opencode-session"].startswith("engram-")
+    assert "/" not in headers["x-opencode-session"]
 
 
 def test_openai_compat_complete_returns_parsed_json():
@@ -100,9 +141,13 @@ def test_openai_compat_complete_returns_parsed_json():
 
     # Monkey-patch the underlying client
     fake_response = MagicMock()
-    fake_response.choices = [MagicMock(message=MagicMock(
-        content=json.dumps({"store": True, "reason": "fact"}),
-    ))]
+    fake_response.choices = [
+        MagicMock(
+            message=MagicMock(
+                content=json.dumps({"store": True, "reason": "fact"}),
+            )
+        )
+    ]
     fake_response.usage = MagicMock(prompt_tokens=20, completion_tokens=10)
     provider._client.chat.completions.create = MagicMock(return_value=fake_response)
 
@@ -121,7 +166,10 @@ def test_openai_compat_retries_on_malformed_json():
     from engram.models.providers.openai_compat import OpenAICompatCoreProvider
 
     cfg = CoreModelConfig(
-        provider="openai", api_key="sk", model_path="gpt-4o-mini", temperature=1.0,
+        provider="openai",
+        api_key="sk",
+        model_path="gpt-4o-mini",
+        temperature=1.0,
     )
     provider = OpenAICompatCoreProvider(cfg)
 
@@ -129,14 +177,20 @@ def test_openai_compat_retries_on_malformed_json():
     bad.choices = [MagicMock(message=MagicMock(content="I think the answer is yes"))]
     bad.usage = MagicMock(prompt_tokens=5, completion_tokens=5)
     good = MagicMock()
-    good.choices = [MagicMock(message=MagicMock(
-        content=json.dumps({"store": False, "reason": "pleasantry"}),
-    ))]
+    good.choices = [
+        MagicMock(
+            message=MagicMock(
+                content=json.dumps({"store": False, "reason": "pleasantry"}),
+            )
+        )
+    ]
     good.usage = MagicMock(prompt_tokens=6, completion_tokens=6)
     provider._client.chat.completions.create = MagicMock(side_effect=[bad, good])
 
     result = provider.complete(system_prompt="[GATE] ...", user_prompt="...")
     assert result.output == {"store": False, "reason": "pleasantry"}
+    assert result.tokens_in == 11
+    assert result.tokens_out == 11
     assert provider._client.chat.completions.create.call_count == 2
     assert [
         call.kwargs["temperature"]
@@ -149,7 +203,8 @@ def test_openai_compat_disables_json_mode_for_ollama():
     from engram.models.providers.openai_compat import OpenAICompatCoreProvider
 
     cfg = CoreModelConfig(
-        provider="ollama", api_key="sk",
+        provider="ollama",
+        api_key="sk",
         api_base="http://localhost:11434/v1",
         model_path="qwen2.5:7b",
     )
@@ -161,6 +216,7 @@ def test_build_frontier_works_for_openai():
     cfg = FrontierLlmConfig(provider="openai", api_key="sk", model_path="gpt-4o-mini")
     p = build_frontier_provider(cfg)
     from engram.models.providers.openai_compat import OpenAICompatFrontierProvider
+
     assert isinstance(p, OpenAICompatFrontierProvider)
 
 
@@ -173,6 +229,7 @@ def test_build_frontier_works_for_openai_responses():
     )
     p = build_frontier_provider(cfg)
     from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
     assert isinstance(p, OpenAIResponsesFrontierProvider)
 
 
@@ -203,6 +260,32 @@ def test_openai_responses_frontier_parses_verdict():
     assert call.kwargs["model"] == "muse-spark-1.3-contributor"
     assert call.kwargs["temperature"] == 1.0
     assert call.kwargs["reasoning"] == {"effort": "low"}
+
+
+def test_openai_responses_frontier_sends_opencode_session_header():
+    from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
+    provider = OpenAIResponsesFrontierProvider(
+        FrontierLlmConfig(
+            provider="openai_responses",
+            api_key="sk-test",
+            api_base="https://opencode.ai/zen/go/v1",
+            model_path="muse-spark-1.3-contributor",
+            temperature=1.0,
+        )
+    )
+    response = MagicMock()
+    response.output_text = json.dumps({"verdict": "ANSWER", "answer": "Stored answer"})
+    response.usage = MagicMock(input_tokens=12, output_tokens=7)
+    provider._client.responses.create = MagicMock(return_value=response)
+
+    with model_request_session("sess-chat-1"):
+        provider.answer(system_prompt="system", msc="context", user_query="question")
+
+    assert provider._client.responses.create.call_args.kwargs["extra_headers"] == {
+        "User-Agent": "engram/0.1.0",
+        "x-opencode-session": "sess-chat-1",
+    }
 
 
 def test_openai_compat_frontier_maps_api_errors_to_core_model_error():

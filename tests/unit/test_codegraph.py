@@ -23,15 +23,27 @@ def test_python_analysis_extracts_definitions_and_relationships():
                 "    def charge(self, invoice_id):\n"
                 "        return find_invoice(invoice_id)\n",
             ),
-            CodeSourceFile("app/repository.py", "def find_invoice(invoice_id):\n    return invoice_id\n"),
+            CodeSourceFile(
+                "app/repository.py", "def find_invoice(invoice_id):\n    return invoice_id\n"
+            ),
         ],
     )
 
     assert graph.ok
-    assert {node.node_type for node in graph.nodes} >= {"PROJECT", "DIRECTORY", "FILE", "CLASS", "METHOD", "FUNCTION"}
+    assert {node.node_type for node in graph.nodes} >= {
+        "PROJECT",
+        "DIRECTORY",
+        "FILE",
+        "CLASS",
+        "METHOD",
+        "FUNCTION",
+    }
     assert ("IMPORTS", "RESOLVED") in _relations(graph)
     assert ("CALLS", "RESOLVED") in _relations(graph)
-    assert any(edge.edge_type == "EXTENDS" and edge.properties["resolution"] == "EXTERNAL" for edge in graph.edges)
+    assert any(
+        edge.edge_type == "EXTENDS" and edge.properties["resolution"] == "EXTERNAL"
+        for edge in graph.edges
+    )
     charge = next(node for node in graph.nodes if node.display_name == "charge")
     assert charge.properties["signature"] == "def charge(self, invoice_id)"
     assert charge.properties["line_start"] == 3
@@ -68,15 +80,27 @@ def test_typescript_analysis_extracts_import_calls_and_inheritance():
 
 def test_reupload_replaces_only_the_named_project_graph():
     store = InMemoryKnowledgeGraph()
-    first = analyze_project("Payments", [CodeSourceFile("old.py", "def old_handler():\n    return 1\n")])
-    other = analyze_project("Users", [CodeSourceFile("user.py", "def create_user():\n    return 1\n")])
-    store.replace_code_project(
-        project_uri=first.project_uri, nodes=first.storage_nodes(), edges=first.storage_edges(), tenant_id="t1"
+    first = analyze_project(
+        "Payments", [CodeSourceFile("old.py", "def old_handler():\n    return 1\n")]
+    )
+    other = analyze_project(
+        "Users", [CodeSourceFile("user.py", "def create_user():\n    return 1\n")]
     )
     store.replace_code_project(
-        project_uri=other.project_uri, nodes=other.storage_nodes(), edges=other.storage_edges(), tenant_id="t1"
+        project_uri=first.project_uri,
+        nodes=first.storage_nodes(),
+        edges=first.storage_edges(),
+        tenant_id="t1",
     )
-    refreshed = analyze_project("Payments", [CodeSourceFile("new.py", "def charge():\n    return 1\n")])
+    store.replace_code_project(
+        project_uri=other.project_uri,
+        nodes=other.storage_nodes(),
+        edges=other.storage_edges(),
+        tenant_id="t1",
+    )
+    refreshed = analyze_project(
+        "Payments", [CodeSourceFile("new.py", "def charge():\n    return 1\n")]
+    )
     store.replace_code_project(
         project_uri=refreshed.project_uri,
         nodes=refreshed.storage_nodes(),

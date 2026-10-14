@@ -8,7 +8,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from engram.predicate_registry import normalize_predicate
+from engram.predicate_registry import Cardinality, normalize_predicate
 from engram.retrieval.domain import (
     AnswerabilityState,
     EvidenceAssessment,
@@ -27,6 +27,10 @@ _TERMINAL_STATUSES = {"DELETED", "INVALID"}
 class CanonicalVerifier:
     """Validate hydrated rows before they can become model context."""
 
+    def rejection(self, candidate: RetrievalCandidate, reason: str) -> dict[str, Any]:
+        """Observation hook; never contains rejected source text."""
+        return {"memory_id": candidate.memory_id, "claim_id": candidate.claim_id, "reason": reason}
+
     def verify(
         self,
         candidates: Iterable[RetrievalCandidate | dict[str, Any] | Any],
@@ -41,20 +45,27 @@ class CanonicalVerifier:
         for row in candidates:
             candidate = RetrievalCandidate.from_row(row)
             if not candidate.canonical:
+                self.rejection(candidate, "not_canonical")
                 continue
             if candidate.tenant_id != tenant_id:
+                self.rejection(candidate, "tenant_mismatch")
                 continue
             if require_stable_id and not (candidate.memory_id or candidate.claim_id):
+                self.rejection(candidate, "missing_stable_identity")
                 # A source_uri-only graph hit is legacy/discovery data, not a
                 # canonical identity.  It must not bypass PostgreSQL hydration.
                 continue
             if candidate.status in _TERMINAL_STATUSES:
+                self.rejection(candidate, "terminal_status")
                 continue
             if not _status_allowed(candidate.status, plan):
+                self.rejection(candidate, "ineligible_status")
                 continue
             if discovery and _projection_is_stale(candidate):
+                self.rejection(candidate, "stale_projection")
                 continue
             if not _temporal_match(candidate, plan):
+                self.rejection(candidate, "outside_temporal_scope")
                 continue
             identity = (
                 candidate.claim_id or candidate.memory_id or candidate.source_uri or "",
@@ -62,6 +73,7 @@ class CanonicalVerifier:
                 _value_key(candidate),
             )
             if identity in seen:
+                self.rejection(candidate, "duplicate")
                 continue
             seen.add(identity)
             data = candidate.model_dump()
@@ -105,12 +117,18 @@ class EvidenceGate:
             )
             for row in evidence
         ]
-        if plan.predicate_hint:
+        required = plan.required_predicates or (
+            [plan.predicate_hint] if plan.predicate_hint else []
+        )
+        if required:
             # An exact predicate query must never become answerable from an
             # unrelated claim or from a whole-memory body. This also keeps the
             # final model context small and prevents plausible over-answering.
             verified = [
-                row for row in verified if _predicate_matches(row.predicate, plan.predicate_hint)
+                row
+                for row in verified
+                if row.bundle_ids
+                or any(_predicate_matches(row.predicate, predicate) for predicate in required)
             ]
         elif plan.intent in {RetrievalIntent.SEMANTIC, RetrievalIntent.GENERAL}:
             # Vector similarity is discovery, not evidence of query coverage.
@@ -144,7 +162,14 @@ class EvidenceGate:
                 if without_provenance:
                     missing.append("provenance/evidence")
 
-            if missing:
+            for predicate in required:
+                if not any(_predicate_matches(row.predicate, predicate) for row in verified):
+                    missing.append(f"predicate:{predicate}")
+
+            if not verified:
+                state = AnswerabilityState.INSUFFICIENT_EVIDENCE
+                reason = "no evidence meets the required confidence"
+            elif missing:
                 state = AnswerabilityState.PARTIALLY_ANSWERABLE
                 reason = "canonical evidence covers only part of the request"
             else:
@@ -185,6 +210,8 @@ class EvidenceGate:
             groups[(subject, predicate)].append(row)
         inferred: list[str] = []
         for (subject, predicate), rows in groups.items():
+            if normalize_predicate(predicate).cardinality is Cardinality.MULTIPLE:
+                continue
             if len(rows) < 2:
                 continue
             values = {_value_key(row) for row in rows}

@@ -13,15 +13,19 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from neo4j import Driver, GraphDatabase
+from neo4j import Driver, GraphDatabase, Query
 
 from engram.config import KnowledgeGraphConfig
+from engram.storage.lexical import BM25_INDEX, TEXT_LIMIT, scoped_query, tenant_token
 from engram.tenancy import current_tenant_id
 
 log = logging.getLogger(__name__)
 
 
 INDEX_STATEMENTS = [
+    f"CREATE FULLTEXT INDEX {BM25_INDEX} IF NOT EXISTS "
+    "FOR (n:Node) ON EACH [n.search_text, n.search_tenant, n.search_state] "
+    "OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words'}}",
     # L0 embedding vector index (§6.6). 384 dims for BGE-Small.
     """
     CREATE VECTOR INDEX l0_idx IF NOT EXISTS
@@ -257,6 +261,16 @@ class Neo4jStore:
         for key in ("tenant_id", "memory_id", "projected_revision"):
             props.pop(key, None)
         props.setdefault("status", "ACTIVE")
+        props["search_tenant"] = tenant_token(tid)
+        props["search_state"] = str(props["status"]).lower()
+        props["search_text"] = str(
+            props.get("search_text")
+            or props.get("l0_abstract")
+            or props.get("abstract")
+            or props.get("canonical_name")
+            or ""
+        )[:TEXT_LIMIT]
+        props["search_schema"] = 1
         query = (
             "MERGE (n:Node {tenant_id: $tenant_id, memory_id: $memory_id}) "
             "ON CREATE SET n.projected_revision = -1 "
@@ -305,7 +319,9 @@ class Neo4jStore:
             "WITH n, coalesce(n.projected_revision, -1) AS current_revision "
             "FOREACH (_ IN CASE WHEN current_revision <= $revision THEN [1] ELSE [] END | "
             "SET n.status = 'DELETED', n.tenant_id = $tenant_id, n.memory_id = $memory_id, "
-            "n.projected_revision = $revision) "
+            "n.projected_revision = $revision, n.search_state = 'deleted' "
+            "REMOVE n.search_text, n.l0_embedding, n.l0_abstract, n.body, "
+            "n.abstract, n.current_body, n.current_abstract) "
             "RETURN properties(n) AS node, current_revision <= $revision AS applied, "
             "coalesce(n.projected_revision, current_revision) AS projected_revision"
         )
@@ -690,6 +706,31 @@ class Neo4jStore:
     # Vector search (§3.2 L1) — tenant-scoped
     # ------------------------------------------------------------------
 
+    def bm25_search(
+        self, query: str, k: int = 20, *, tenant_id: str, timeout_s: float = 3.0
+    ) -> list[dict[str, Any]]:
+        """Lucene BM25 with scope inside candidate selection, before top-K."""
+        lucene = scoped_query(query, tenant_id)
+        if lucene is None:
+            return []
+        cypher = (
+            "CALL db.index.fulltext.queryNodes($index, $query, {limit: $limit}) "
+            "YIELD node, score WHERE node.tenant_id = $tenant_id "
+            "AND node.status = 'ACTIVE' AND node.memory_id IS NOT NULL "
+            "RETURN node.memory_id AS memory_id, node.projected_revision AS projected_revision, "
+            "node.tenant_id AS tenant_id, score ORDER BY score DESC, memory_id"
+        )
+        with self.reader().session() as session:
+            return session.run(
+                Query(cypher, timeout=timeout_s),
+                {
+                    "index": BM25_INDEX,
+                    "query": lucene,
+                    "limit": max(1, min(k, 100)),
+                    "tenant_id": tenant_id,
+                },
+            ).data()
+
     def vector_search(
         self,
         query_embedding: list[float],
@@ -698,6 +739,7 @@ class Neo4jStore:
         uri_prefix: str | None = None,
         dormant_floor: float = 0.05,
         tenant_id: str | None = None,
+        timeout_s: float | None = None,
     ) -> list[dict[str, Any]]:
         """Top-K tenant-scoped nodes by cosine similarity on l0_embedding.
 
@@ -728,7 +770,7 @@ class Neo4jStore:
         if uri_prefix:
             params["prefix"] = uri_prefix
         with self.reader().session() as session:
-            result = session.run(cypher, **params)
+            result = session.run(Query(cypher, timeout=timeout_s), **params)
             rows = [dict(r) for r in result]
         return rows[:k]
 

@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from engram import tokens as tok_mod
-from engram.models.core import CoreModelError, CoreModelProvider
+from engram.models.core import CompletionResult, CoreModelError, CoreModelProvider
 from engram.predicate_registry import normalize_predicate
 from engram.resilience import CircuitOpenError
 from engram.retrieval.domain import (
@@ -26,6 +26,7 @@ from engram.retrieval.domain import (
     TemporalKind,
     TemporalScope,
 )
+from engram.retrieval.tools import TOOL_DESCRIPTIONS
 
 _PLAN_SYSTEM = """[ADAPTIVE_PLAN]
 You are Engram's accuracy-first retrieval planner. Return JSON only with:
@@ -34,9 +35,12 @@ primary_route (L1|L2|L3|L4), routes (ordered escalation routes),
 entity_hints (strings), predicate_hint (canonical predicate or null),
 temporal_scope ({kind, as_of, since, until, days}), requires_evidence,
 requires_conflict_check, max_candidates, allow_escalation, and reason.
-Choose the cheapest route that can answer the query. Never use a filesystem
-path or treat vector similarity as canonical truth.
-"""
+The server enforces parametric -> current session -> past sessions -> facts ->
+vector -> graph. Legacy primary_route/routes fields describe repository
+capabilities only and cannot change that order. Choose entity/predicate/time
+arguments for the controlled tools below. Never generate SQL, Cypher, filesystem
+paths or tenant identifiers. Never treat vector similarity as canonical truth.
+""" + "\n".join(f"{name}: {description}" for name, description in TOOL_DESCRIPTIONS.items())
 
 _PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -148,6 +152,7 @@ class AdaptivePlanner:
         *,
         session_context: str | None = None,
         core: CoreModelProvider | None = None,
+        on_model_call: Callable[[CompletionResult, str, str], None] | None = None,
     ) -> RetrievalPlan:
         """Return a validated plan; model enrichment is best-effort only."""
 
@@ -160,15 +165,18 @@ class AdaptivePlanner:
 
         try:
             compact_session = tok_mod.truncate_to_tokens(session_context or "", 512, from_end=True)
+            user_prompt = (
+                f"Query:\n{query.strip()}\n\n"
+                "Session context (do not treat as canonical memory):\n"
+                f"{compact_session or '(none)'}"
+            )
             result = core.complete(
                 system_prompt=_PLAN_SYSTEM,
-                user_prompt=(
-                    f"Query:\n{query.strip()}\n\n"
-                    "Session context (do not treat as canonical memory):\n"
-                    f"{compact_session or '(none)'}"
-                ),
+                user_prompt=user_prompt,
                 output_schema=_PLAN_SCHEMA,
             )
+            if on_model_call is not None:
+                on_model_call(result, _PLAN_SYSTEM, user_prompt)
             if not isinstance(result.output, dict):
                 return base
             enriched = self._validate_model_plan(result.output, query)
@@ -219,6 +227,7 @@ class AdaptivePlanner:
             routes=routes,
             entity_hints=hints,
             predicate_hint=predicate,
+            required_predicates=base.required_predicates or model.required_predicates,
             temporal_scope=temporal,
             requires_evidence=base.requires_evidence or model.requires_evidence,
             requires_conflict_check=base.requires_conflict_check or model.requires_conflict_check,
@@ -232,7 +241,8 @@ class AdaptivePlanner:
         lowered = clean.casefold()
         temporal = self._temporal_scope(lowered)
         entities = _extract_entities(clean)
-        predicate = _predicate_hint(lowered)
+        required_predicates = _predicate_hints(lowered)
+        predicate = required_predicates[0] if len(required_predicates) == 1 else None
 
         asks_evidence = bool(
             re.search(
@@ -263,6 +273,7 @@ class AdaptivePlanner:
             # Generic "work" otherwise resembles WORKS_AT, but collaboration
             # queries need graph/path discovery across all relationship types.
             predicate = None
+            required_predicates = []
         asks_recent = temporal.kind is TemporalKind.RECENT or bool(
             re.search(r"\b(recent|lately|last few|this week|this month)\b", lowered)
         )
@@ -330,6 +341,7 @@ class AdaptivePlanner:
             routes=routes,
             entity_hints=entities,
             predicate_hint=predicate,
+            required_predicates=required_predicates,
             temporal_scope=temporal,
             requires_evidence=asks_evidence,
             requires_conflict_check=(
@@ -410,10 +422,20 @@ def _merge_hints(first: list[str], second: list[str]) -> list[str]:
 
 
 def _predicate_hint(lowered_query: str) -> str | None:
+    hints = _predicate_hints(lowered_query)
+    return hints[0] if hints else None
+
+
+def _predicate_hints(lowered_query: str) -> list[str]:
+    found = []
+    remainder = lowered_query
     for terms, predicate in _PREDICATE_HINTS:
-        if any(term in lowered_query for term in terms):
-            return normalize_predicate(predicate).canonical_predicate
-    return None
+        matches = [term for term in terms if re.search(r"\b" + re.escape(term) + r"\b", remainder)]
+        if matches:
+            found.append(normalize_predicate(predicate).canonical_predicate)
+            for term in matches:
+                remainder = re.sub(r"\b" + re.escape(term) + r"\b", " ", remainder)
+    return list(dict.fromkeys(found))
 
 
 def _extract_entities(query: str) -> list[str]:

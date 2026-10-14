@@ -37,4 +37,5 @@ def build_control_plane_store(cfg: EngramConfig) -> PostgresStore:
         code_ingest_task_queue=cfg.temporal.code_ingest_task_queue,
         projection_task_queue=cfg.temporal.projection_task_queue,
         consolidation_task_queue=cfg.temporal.consolidation_task_queue,
+        overview_debounce_seconds=cfg.consolidation.overview_debounce_seconds,
     )

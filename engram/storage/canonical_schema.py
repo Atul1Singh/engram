@@ -13,6 +13,8 @@ stable, database-enforced UUID identities.
 
 from __future__ import annotations
 
+from engram.storage.session_search import SESSION_SEARCH_INDEXES
+
 # Keep this SQL idempotent: tests and local bootstrap code may run it more than
 # once.  The Alembic revision executes the same statements after revision
 # 0001, where the ``events`` table is already present.
@@ -346,7 +348,9 @@ def schema_statements() -> list[str]:
     migration bootstrap.
     """
 
-    return [statement.strip() for statement in CANONICAL_SCHEMA_SQL.split(";") if statement.strip()]
+    return [statement.strip() for statement in CANONICAL_SCHEMA_SQL.split(";") if statement.strip()] + [
+        SESSION_SEARCH_INDEXES[2]
+    ]
 
 
 __all__ = ["CANONICAL_SCHEMA_SQL", "schema_statements"]

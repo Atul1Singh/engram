@@ -93,3 +93,4 @@ class EmbeddingService:
                 results[idx] = vec
                 self._cache.set(t, vec, model_tag=self._model_tag)
         return [r for r in results if r is not None]
+    

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import asdict
 from typing import Any
 
@@ -10,6 +12,20 @@ from engram.config import ConsolidationConfig
 from engram.models.core import CoreModelProvider
 from engram.models.request_context import model_request_session
 from engram.storage.memory_repository import MemoryRepository
+
+_OVERVIEW_OUTPUT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "overview": {"type": "string"},
+        "claim_ids": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["overview", "claim_ids"],
+}
+
+
+class OverviewInputBudgetError(ValueError):
+    """Scope must be partitioned before a complete summary can be generated."""
 
 
 def consolidate_overview(
@@ -26,14 +42,45 @@ def consolidate_overview(
     node = repository.resolve_memory_ref(node_id, tenant_id=tenant_id, include_historical=False)
     if node is None:
         raise ValueError(f"canonical overview scope not found: {node_id}")
-    children = repository.get_children(node.id, tenant_id=tenant_id)
+    existing = repository.get_overview(node.id, tenant_id=tenant_id, require_current=True)
+    if existing is not None:
+        return
+    # Capture canonical descendants, not generated child summaries. This
+    # includes source facts underneath nested collections without compounding
+    # lossy summaries or silently omitting overflowing branches.
+    children = []
+    pending = list(repository.get_children(node.id, tenant_id=tenant_id))
+    seen = {node.id}
+    while pending:
+        child = pending.pop(0)
+        if child.id in seen:
+            continue
+        seen.add(child.id)
+        children.append(child)
+        if len(children) > cfg.overview_max_children:
+            raise OverviewInputBudgetError(
+                "overview scope exceeds configured source budget; partition the scope"
+            )
+        pending.extend(repository.get_children(child.id, tenant_id=tenant_id))
+    dependencies: list[dict[str, Any]] = []
     child_abstracts: list[dict[str, str]] = []
     child_relations: list[dict[str, Any]] = []
-    for child in children:
-        snapshot = repository.get_current_state(child.id, tenant_id=tenant_id)
+    sources = [node, *children] if cfg.quality_mode == "enforce" else children
+    for child in sources:
+        snapshot = repository.get_current_state(child.id, tenant_id=tenant_id,
+            include_historical_claims=cfg.quality_mode == "enforce")
         if snapshot is None:
+            if cfg.quality_mode == "enforce":
+                raise ValueError("overview source disappeared during input capture")
             continue
         version = snapshot.current_version
+        dependencies.append(
+            {
+                "memory_id": str(child.id),
+                "revision": snapshot.node.revision,
+                "version_id": str(version.id) if version else None,
+            }
+        )
         child_abstracts.append(
             {
                 "source_uri": child.canonical_uri,
@@ -48,26 +95,44 @@ def consolidate_overview(
             {
                 "claim_id": str(claim.id),
                 "subject_id": str(claim.subject_id),
+                "subject_name": child.canonical_name,
                 "predicate": claim.predicate,
                 "object_entity_id": (
                     str(claim.object_entity_id) if claim.object_entity_id else None
                 ),
                 "object_value": claim.object_value,
                 "status": claim.status,
+                "valid_from": str(claim.valid_from) if claim.valid_from else None,
+                "valid_until": str(claim.valid_until) if claim.valid_until else None,
+                "asserted_at": str(claim.asserted_at),
+                "source_event_id": claim.source_event_id,
+                "source_version_id": str(claim.source_version_id) if claim.source_version_id else None,
+                "source_metadata": claim.metadata,
+                "evidence": [asdict(e) for e in snapshot.evidence if e.claim_id == claim.id],
             }
             for claim in snapshot.claims
         )
     prompt = prompts.render(
-        "overview",
+        "canonical_overview",
         directory_uri=node.canonical_uri,
         children_abstracts=child_abstracts,
         children_relations=child_relations,
         overview_max_tokens=cfg.overview_max_tokens,
+        quality_mode=cfg.quality_mode,
     )
+    from engram import tokens
+
+    if tokens.count_tokens(prompt) > cfg.overview_input_tokens:
+        raise OverviewInputBudgetError(
+            "overview input exceeds configured token budget; partition the scope"
+        )
     with model_request_session(str(node.id)):
         result = core.complete(
             system_prompt=prompt,
-            user_prompt="Return the canonical overview text.",
+            user_prompt=("Select canonical claim IDs; leave overview empty. The server renders the claims."
+                         if cfg.quality_mode == "enforce" else "Return the canonical overview text."),
+            output_schema=_OVERVIEW_OUTPUT_SCHEMA,
+            **({"max_tokens": cfg.overview_max_tokens} if cfg.quality_mode == "enforce" else {}),
         )
     if isinstance(result.output, dict):
         text = str(result.output.get("overview") or result.output.get("summary") or "")
@@ -75,8 +140,37 @@ def consolidate_overview(
         text = result.output
     else:
         text = result.raw_text
-    if not text.strip():
+    if not text.strip() and cfg.quality_mode != "enforce":
         raise ValueError("overview model returned empty content")
+    supported = {claim["claim_id"] for claim in child_relations}
+    cited = result.output.get("claim_ids", []) if isinstance(result.output, dict) else []
+    if not isinstance(cited, list) or not all(isinstance(value, str) for value in cited):
+        raise ValueError("overview claim citations must be a list of IDs")
+    if not set(cited) <= supported or (supported and not cited):
+        raise ValueError("overview must cite only supplied canonical claims")
+    cited = list(dict.fromkeys(cited))
+    omitted = sorted(supported - set(cited))
+    if cfg.quality_mode == "enforce":
+        # The model selects salient claims; the server renders their exact
+        # values and qualifiers. Generated prose cannot add uncited facts or
+        # turn an historical claim into a current assertion.
+        selected, rendered = [], []
+        by_id = {claim["claim_id"]: claim for claim in child_relations}
+        for identity in cited:
+            claim = by_id[identity]
+            value = claim["object_entity_id"] or json.dumps(claim["object_value"], ensure_ascii=False)
+            line = (f"- [{identity}] {claim['subject_name'] or claim['subject_id']} "
+                    f"{claim['predicate']}: {value}; status={claim['status']}; "
+                    f"valid={claim['valid_from']}..{claim['valid_until']}; "
+                    f"asserted_at={claim['asserted_at']}; source_event={claim['source_event_id']}; "
+                    f"source_metadata={json.dumps(claim['source_metadata'], ensure_ascii=False, default=str)}")
+            if tokens.count_tokens("\n".join([*rendered, line])) <= cfg.overview_max_tokens - 80:
+                rendered.append(line)
+                selected.append(identity)
+        cited = selected
+        omitted = sorted(supported - set(cited))
+        text = "Derived overview; selected canonical claims, not an exhaustive record.\n" + (
+            "\n".join(rendered) or "No structured claims fit this overview; consult the original records.")
     # Re-read after the model call. A concurrent child mutation changes the
     # scope revision and makes this generated result unsafe to publish.
     current = repository.get_memory(node.id, tenant_id=tenant_id)
@@ -86,7 +180,24 @@ def consolidate_overview(
         scope_id=node.id,
         content=text.strip(),
         input_revision=current.revision,
-        model_metadata={"generator": "muse-spark", "schema": "overview-v2"},
+        expected_revision=node.revision,
+        dependencies=dependencies,
+        model_metadata={
+            "schema": "canonical-overview-v3",
+            "input_fingerprint": hashlib.sha256(
+                json.dumps(
+                    {"revision": node.revision, "dependencies": dependencies,
+                     "claims": child_relations, "abstracts": child_abstracts}, sort_keys=True, default=str
+                ).encode()
+            ).hexdigest(),
+            "claim_ids": cited,
+            "quality_policy": "extractive-claims-v1" if cfg.quality_mode == "enforce" else "legacy",
+            "input_claim_ids": sorted(supported),
+            "omitted_claim_ids": omitted,
+            "coverage": "PARTIAL" if omitted else "ALL_INPUT_CLAIMS",
+            "source_event_ids": sorted({claim["source_event_id"] for claim in child_relations
+                                        if claim["claim_id"] in cited and claim["source_event_id"]}),
+        },
         tenant_id=tenant_id,
     )
     if overview_cache is not None:
@@ -164,7 +275,7 @@ def enqueue_stale_overviews(
             "AND n.status = 'ACTIVE' AND n.memory_type IN ('COLLECTION', 'PROJECT') "
             "AND NOT EXISTS (SELECT 1 FROM memory_overviews o "
             "WHERE o.tenant_id = n.tenant_id AND o.scope_id = n.id "
-            "AND o.input_revision = n.revision) "
+            "AND o.input_revision = n.revision AND o.model_metadata->>'schema' = 'canonical-overview-v3') "
             "ORDER BY n.updated_at LIMIT ?",
             (tenant_id, limit),
         ).fetchall()

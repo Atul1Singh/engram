@@ -36,6 +36,7 @@ except ImportError as err:  # pragma: no cover
     raise SystemExit("`openai` package is not installed. Run `pip install openai`.") from err
 
 from engram.config import CoreModelConfig, FrontierLlmConfig
+from engram.models.budget import call_provider
 from engram.models.core import CompletionResult, CoreModelError, CoreModelProvider
 from engram.models.frontier import FrontierLLMProvider, FrontierVerdict
 from engram.models.request_context import opencode_headers
@@ -86,7 +87,18 @@ def _correction_max_tokens(value: int) -> int:
     malformed/empty-output retry large enough to finish the response.
     """
 
+    from engram.models.budget import current_model_phase
+    if current_model_phase() in {"decomposition", "sufficiency", "output_support"}:
+        return int(value)
     return min(max(int(value) * 2, 4096), 8192)
+
+
+def _sum_usage(first: int | None, second: int | None) -> int | None:
+    """Add usage from two successful API attempts, preserving unknown values."""
+
+    if first is None and second is None:
+        return None
+    return int(first or 0) + int(second or 0)
 
 
 def _supports_json_mode(api_base: str | None) -> bool:
@@ -150,7 +162,7 @@ class OpenAICompatCoreProvider(CoreModelProvider):
         }
         if self._use_json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        return self._client.chat.completions.create(**kwargs)
+        return call_provider(self._client, self._client.chat.completions.create, kwargs, timeout=getattr(self.cfg, "timeout_seconds", 60))
 
     def complete(
         self,
@@ -182,6 +194,9 @@ class OpenAICompatCoreProvider(CoreModelProvider):
             raise CoreModelError(f"openai-compat API error: {err}") from err
         latency_ms = (time.perf_counter() - started) * 1000
         raw_text = resp.choices[0].message.content or ""
+        first_usage = getattr(resp, "usage", None)
+        tokens_in = getattr(first_usage, "prompt_tokens", None) if first_usage else None
+        tokens_out = getattr(first_usage, "completion_tokens", None) if first_usage else None
 
         try:
             output = self.extract_json(raw_text)
@@ -201,13 +216,21 @@ class OpenAICompatCoreProvider(CoreModelProvider):
             raw_text = resp.choices[0].message.content or ""
             output = self.extract_json(raw_text)
             latency_ms = (time.perf_counter() - started) * 1000
+            retry_usage = getattr(resp, "usage", None)
+            tokens_in = _sum_usage(
+                tokens_in,
+                getattr(retry_usage, "prompt_tokens", None) if retry_usage else None,
+            )
+            tokens_out = _sum_usage(
+                tokens_out,
+                getattr(retry_usage, "completion_tokens", None) if retry_usage else None,
+            )
 
-        usage = getattr(resp, "usage", None)
         return CompletionResult(
             output=output,
             raw_text=raw_text,
-            tokens_in=getattr(usage, "prompt_tokens", None) if usage else None,
-            tokens_out=getattr(usage, "completion_tokens", None) if usage else None,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
             latency_ms=latency_ms,
         )
 
@@ -262,7 +285,7 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
         headers = opencode_headers(self.cfg.api_base)
         if headers:
             kwargs["extra_headers"] = headers
-        return self._client.responses.create(**kwargs)
+        return call_provider(self._client, self._client.responses.create, kwargs, timeout=getattr(self.cfg, "timeout_seconds", 60))
 
     def complete(
         self,
@@ -291,6 +314,9 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
         # Let the normal JSON correction path handle an empty first response;
         # only the final retry should raise the richer provider diagnostic.
         raw_text = _response_output_text(resp)
+        first_usage = getattr(resp, "usage", None)
+        tokens_in = getattr(first_usage, "input_tokens", None) if first_usage else None
+        tokens_out = getattr(first_usage, "output_tokens", None) if first_usage else None
 
         try:
             output = self.extract_json(raw_text)
@@ -307,14 +333,22 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
             )
             raw_text = _require_response_output_text(resp)
             output = self.extract_json(raw_text)
+            retry_usage = getattr(resp, "usage", None)
+            tokens_in = _sum_usage(
+                tokens_in,
+                getattr(retry_usage, "input_tokens", None) if retry_usage else None,
+            )
+            tokens_out = _sum_usage(
+                tokens_out,
+                getattr(retry_usage, "output_tokens", None) if retry_usage else None,
+            )
 
         latency_ms = (time.perf_counter() - started) * 1000
-        usage = getattr(resp, "usage", None)
         return CompletionResult(
             output=output,
             raw_text=raw_text,
-            tokens_in=getattr(usage, "input_tokens", None) if usage else None,
-            tokens_out=getattr(usage, "output_tokens", None) if usage else None,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
             latency_ms=latency_ms,
         )
 
@@ -356,7 +390,28 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
         }
         if self._use_json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        return self._client.chat.completions.create(**kwargs)
+        return call_provider(self._client, self._client.chat.completions.create, kwargs, timeout=getattr(self.cfg, "timeout_seconds", 60))
+
+    def plan_retrieval(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        output_schema: dict[str, Any],
+    ) -> CompletionResult:
+        system = _retrieval_system(system_prompt, output_schema)
+        started = time.perf_counter()
+        try:
+            response = self._call_chat(system=system, user=user_prompt)
+        except openai.APIError as err:
+            raise CoreModelError(f"openai-compat frontier planning API error: {err}") from err
+        usage = getattr(response, "usage", None)
+        return _retrieval_result(
+            response.choices[0].message.content or "",
+            tokens_in=getattr(usage, "prompt_tokens", None) if usage else None,
+            tokens_out=getattr(usage, "completion_tokens", None) if usage else None,
+            latency_ms=(time.perf_counter() - started) * 1000,
+        )
 
     def answer(
         self,
@@ -476,7 +531,28 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
         headers = opencode_headers(getattr(self.cfg, "api_base", None))
         if headers:
             kwargs["extra_headers"] = headers
-        return self._client.responses.create(**kwargs)
+        return call_provider(self._client, self._client.responses.create, kwargs, timeout=getattr(self.cfg, "timeout_seconds", 60))
+
+    def plan_retrieval(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        output_schema: dict[str, Any],
+    ) -> CompletionResult:
+        system = _retrieval_system(system_prompt, output_schema)
+        started = time.perf_counter()
+        try:
+            response = self._call_responses(system=system, user=user_prompt)
+        except openai.APIError as err:
+            raise CoreModelError(f"openai-responses frontier planning API error: {err}") from err
+        usage = getattr(response, "usage", None)
+        return _retrieval_result(
+            _require_response_output_text(response),
+            tokens_in=getattr(usage, "input_tokens", None) if usage else None,
+            tokens_out=getattr(usage, "output_tokens", None) if usage else None,
+            latency_ms=(time.perf_counter() - started) * 1000,
+        )
 
     def answer(
         self,
@@ -521,6 +597,34 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
             tokens_out=getattr(usage, "output_tokens", None) if usage else None,
             latency_ms=latency_ms,
         )
+
+
+def _retrieval_system(system_prompt: str, output_schema: dict[str, Any]) -> str:
+    return (
+        system_prompt
+        + _CORE_SYSTEM_SUFFIX
+        + "\n\nOutput schema:\n"
+        + json.dumps(output_schema, indent=2)
+    )
+
+
+def _retrieval_result(
+    raw_text: str,
+    *,
+    tokens_in: int | None,
+    tokens_out: int | None,
+    latency_ms: float,
+) -> CompletionResult:
+    output = CoreModelProvider.extract_json(raw_text)
+    if not isinstance(output, dict):
+        raise CoreModelError("frontier retrieval plan must be a JSON object")
+    return CompletionResult(
+        output=output,
+        raw_text=raw_text,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        latency_ms=latency_ms,
+    )
 
 
 def _response_output_text(response: Any) -> str:

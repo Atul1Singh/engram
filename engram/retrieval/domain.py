@@ -104,6 +104,7 @@ class RetrievalPlan(BaseModel):
     routes: list[RetrievalRoute] = Field(default_factory=list, max_length=4)
     entity_hints: list[str] = Field(default_factory=list, max_length=16)
     predicate_hint: str | None = Field(default=None, max_length=128)
+    required_predicates: list[str] = Field(default_factory=list, max_length=16)
     temporal_scope: TemporalScope = Field(default_factory=TemporalScope)
     requires_evidence: bool = False
     requires_conflict_check: bool = False
@@ -188,6 +189,7 @@ class RetrievalCandidate(BaseModel):
     projected_revision: int | None = Field(default=None, ge=0)
     canonical: bool = False
     evidence_ids: list[str] = Field(default_factory=list)
+    bundle_ids: list[str] = Field(default_factory=list)
     provenance: Any = None
     conflict_group: str | None = None
     conflict: bool = False

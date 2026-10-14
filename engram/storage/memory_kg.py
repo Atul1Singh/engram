@@ -22,10 +22,13 @@ to `neo4j`. The indexes created in `ensure_indexes()` are no-ops.
 from __future__ import annotations
 
 import logging
+import math
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from engram.storage.lexical import TEXT_LIMIT, query_terms
 from engram.tenancy import current_tenant_id
 
 log = logging.getLogger(__name__)
@@ -194,6 +197,13 @@ class InMemoryKnowledgeGraph:
         for field_name in ("tenant_id", "memory_id", "projected_revision"):
             props.pop(field_name, None)
         props.setdefault("status", "ACTIVE")
+        props["search_text"] = str(
+            props.get("search_text")
+            or props.get("l0_abstract")
+            or props.get("abstract")
+            or props.get("canonical_name")
+            or ""
+        )[:TEXT_LIMIT]
         with self._lock:
             existing = self._nodes.get(key, {})
             current = int(existing.get("projected_revision", -1))
@@ -246,6 +256,16 @@ class InMemoryKnowledgeGraph:
                 "status": "DELETED",
                 "projected_revision": incoming,
             }
+            for field in (
+                "search_text",
+                "l0_embedding",
+                "l0_abstract",
+                "body",
+                "abstract",
+                "current_body",
+                "current_abstract",
+            ):
+                merged.pop(field, None)
             self._nodes[key] = merged
             return {"node": dict(merged), "applied": True, "projected_revision": incoming}
 
@@ -596,6 +616,58 @@ class InMemoryKnowledgeGraph:
     # Vector search
     # ------------------------------------------------------------------
 
+    def bm25_search(
+        self, query: str, k: int = 20, *, tenant_id: str, timeout_s: float = 3.0
+    ) -> list[dict[str, Any]]:
+        """Small-fixture BM25 with Unicode tokenization; production uses Lucene."""
+        del timeout_s
+        terms = query_terms(query)
+        if not terms:
+            return []
+        with self._lock:
+            corpus = [
+                dict(node)
+                for node in self._nodes.values()
+                if node.get("memory_id") and node.get("status") == "ACTIVE"
+            ]
+        # Do not use query_terms here: document term frequencies and length
+        # must retain repeated tokens and must not use the query's 32-term cap.
+        import re
+
+        counts = [
+            Counter(re.findall(r"[^\W_]+", str(n.get("search_text") or "").casefold()))
+            for n in corpus
+        ]
+        nonempty = sum(bool(c) for c in counts)
+        if not nonempty:
+            return []
+        average = sum(sum(c.values()) for c in counts) / nonempty
+        frequencies = {term: sum(term in c for c in counts) for term in terms}
+        rows = []
+        for node, count in zip(corpus, counts, strict=True):
+            if node.get("tenant_id") != tenant_id or not count:
+                continue
+            length = sum(count.values())
+            score = sum(
+                math.log(1 + (nonempty - frequencies[t] + 0.5) / (frequencies[t] + 0.5))
+                * count[t]
+                / (count[t] + 1.2 * (0.25 + 0.75 * length / average))
+                for t in terms
+                if count[t]
+            )
+            if score > 0:
+                rows.append(
+                    {
+                        "memory_id": node["memory_id"],
+                        "tenant_id": tenant_id,
+                        "projected_revision": node.get("projected_revision"),
+                        "score": score,
+                    }
+                )
+        return sorted(rows, key=lambda row: (-row["score"], row["memory_id"]))[
+            : max(1, min(k, 100))
+        ]
+
     def vector_search(
         self,
         query_embedding: list[float],
@@ -665,6 +737,43 @@ class InMemoryKnowledgeGraph:
         cypher_upper = cypher.upper()
 
         with self._lock:
+            if "T_CANONICAL_PATHS" in cypher_upper:
+                statuses = set(params.get("statuses", ["ACTIVE", "CURRENT"]))
+                hops = max(1, min(int(params.get("hops", 2)), 4))
+                queue = [(f"memory:{memory_id}", []) for memory_id in params["memory_ids"]]
+                paths = []
+                while queue and len(paths) < limit:
+                    node_key, edges = queue.pop(0)
+                    node = self._nodes.get((tid, node_key))
+                    if node is None or node.get("status") not in statuses:
+                        continue
+                    if edges:
+                        paths.append({"claims": edges})
+                    if len(edges) >= hops:
+                        continue
+                    for edge in self._edges:
+                        if (
+                            edge.tenant_id != tid
+                            or edge.type != "RELATES_TO"
+                            or edge.props.get("status") not in statuses
+                            or not edge.props.get("claim_id")
+                        ):
+                            continue
+                        if edge.props["claim_id"] in {item["claim_id"] for item in edges}:
+                            continue
+                        if node_key not in {edge.subject_uri, edge.object_uri}:
+                            continue
+                        neighbor = (
+                            edge.object_uri if node_key == edge.subject_uri else edge.subject_uri
+                        )
+                        candidate = {
+                            "claim_id": edge.props["claim_id"],
+                            "memory_id": edge.props.get("subject_memory_id"),
+                            "projected_revision": edge.props.get("projected_revision"),
+                        }
+                        queue.append((neighbor, [*edges, candidate]))
+                return paths
+
             # t_children_of — CONTAINS traversal
             if "CONTAINS" in cypher_upper and uri and "SHORTESTPATH" not in cypher_upper:
                 out: list[dict[str, Any]] = []

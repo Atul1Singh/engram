@@ -4,26 +4,61 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+from dotenv import dotenv_values
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 _ENV_REF = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+CONFIG_ENV_SETTINGS = {
+    "ENGRAM_SESSION_COMPACTION_TRIGGER_TOKENS": ("session", "compaction_trigger_tokens"),
+    "ENGRAM_SESSION_COMPACTION_TARGET_RATIO": ("session", "compaction_target_ratio"),
+    "ENGRAM_SESSION_COMPACTION_INPUT_TOKENS": ("session", "compaction_input_tokens"),
+    "ENGRAM_SESSION_COMPACTION_SUMMARY_TOKENS": ("session", "compaction_summary_tokens"),
+    "ENGRAM_RETRIEVAL_QUALITY_MODE": ("retrieval", "quality_mode"),
+}
 
 
-def _interpolate(value: Any) -> Any:
+def configuration_environment(path: str | Path, *, env_file: str | Path | None = None) -> dict[str, str | None]:
+    """Read one dotenv file without exporting it; process values take precedence."""
+    explicit = env_file if env_file is not None else os.environ.get("ENGRAM_ENV_FILE")
+    if explicit is not None and not str(explicit).strip():
+        raise ValueError("ENGRAM_ENV_FILE must not be empty")
+    selected = Path(explicit) if explicit is not None else Path(path).resolve().parent / ".env"
+    if explicit is not None and not selected.is_file():
+        raise FileNotFoundError(f"environment file not found: {selected}")
+    values = dotenv_values(selected, interpolate=False) if selected.is_file() else {}
+    return {**values, **os.environ}
+
+
+def apply_config_environment(raw: dict[str, Any], env: Mapping[str, str | None]) -> dict[str, Any]:
+    """Overlay only documented nonsecret settings; useful before freezing benchmarks."""
+    resolved = {**raw}
+    for name, (section, key) in CONFIG_ENV_SETTINGS.items():
+        if name in env:
+            value = env[name]
+            if value is None or not value.strip():
+                raise ValueError(f"{name} must not be empty")
+            resolved[section] = {**resolved.get(section, {}), key: value}
+    return resolved
+
+
+def _interpolate(value: Any, env: Mapping[str, str | None] | None = None) -> Any:
     """Recursively resolve ${ENV_VAR} references. Unset vars become None."""
+    env = os.environ if env is None else env
     if isinstance(value, str):
         match = _ENV_REF.fullmatch(value)
         if match:
-            return os.environ.get(match.group(1))
-        return _ENV_REF.sub(lambda m: os.environ.get(m.group(1), ""), value)
+            return env.get(match.group(1))
+        return _ENV_REF.sub(lambda m: env.get(m.group(1)) or "", value)
     if isinstance(value, dict):
-        return {k: _interpolate(v) for k, v in value.items()}
+        return {k: _interpolate(v, env) for k, v in value.items()}
     if isinstance(value, list):
-        return [_interpolate(v) for v in value]
+        return [_interpolate(v, env) for v in value]
     return value
 
 
@@ -79,9 +114,7 @@ class CoreModelConfig(BaseModel):
     max_tokens: int = 2048
     # Responses models count hidden reasoning against max_output_tokens. Keep
     # the effort low so structured calls retain budget for their JSON result.
-    reasoning_effort: (
-        Literal["minimal", "low", "medium", "high", "xhigh"] | None
-    ) = "low"
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = "low"
     timeout_seconds: int = 60
 
 
@@ -126,6 +159,9 @@ class CanonicalMemoryConfig(BaseModel):
     allow_filesystem_runtime: bool = True
     legacy_uri_status_code: int = Field(default=410, ge=400, le=499)
     artifact_retention_hours: int = Field(default=24, ge=1, le=720)
+    automatic_user_memory_enabled: bool = False
+    evidence_mode: Literal["legacy", "enforce"] = "legacy"
+    recover_transient_failures: bool = False
 
 
 class KnowledgeGraphConfig(BaseModel):
@@ -206,10 +242,13 @@ class TemporalConfig(BaseModel):
 
 
 class ConsolidationConfig(BaseModel):
+    quality_mode: Literal["legacy", "enforce"] = "legacy"
     poll_interval_seconds: int = 10
     max_concurrent_tasks: int = 4
     overview_max_tokens: int = 2048
     overview_debounce_seconds: int = 30
+    overview_max_children: int = Field(default=100, ge=1, le=1000)
+    overview_input_tokens: int = Field(default=12000, ge=256, le=100000)
     manifest_update_delay_seconds: int = 5
     max_backlog: int = 10000
 
@@ -220,10 +259,25 @@ class SessionCacheConfig(BaseModel):
 
 
 class RetrievalConfig(BaseModel):
+    quality_mode: Literal["legacy", "shadow", "enforce"] = "legacy"
+    query_deadline_seconds: float = Field(default=300, gt=0, le=300)
+    provider_attempt_limit: int = Field(default=32, ge=1, le=64)
+    sufficiency_max_assessments: int = Field(default=6, ge=0, le=6)
+    sufficiency_input_tokens: int = Field(default=6000, ge=256, le=20000)
+    sufficiency_output_tokens: int = Field(default=2048, ge=128, le=4096)
+    conversation_candidates: int = Field(default=30, ge=1, le=30)
     l0_skip: bool = False
+    session_budget_tokens: int = Field(default=6000, ge=256, le=20000)
+    past_session_limit: int = Field(default=8, ge=1, le=30)
+    graph_max_hops: int = Field(default=2, ge=1, le=4)
+    graph_timeout_seconds: int = Field(default=3, ge=1, le=30)
     max_reentries: int = 2
     max_depth: Literal["L0", "L1", "L2", "L3", "L4"] = "L4"
-    max_l1_vector_results: int = 12
+    max_l1_vector_results: int = Field(default=12, ge=1, le=200)
+    hybrid_enabled: bool = True
+    hybrid_candidates_per_channel: int = Field(default=20, ge=1, le=100)
+    hybrid_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    rrf_k: int = Field(default=60, ge=1, le=1000)
     overview_budget_tokens: int = 6000
     full_doc_budget_tokens: int = 20000
     msc_compression_threshold: float = 0.8
@@ -240,8 +294,36 @@ class DecayConfig(BaseModel):
 
 class SessionConfig(BaseModel):
     timeout_minutes: int = 30
+    compaction_trigger_tokens: int = Field(default=64000, ge=256)
+    compaction_target_ratio: float = Field(default=0.5, gt=0, lt=1)
+    compaction_input_tokens: int = Field(default=64000, ge=256)
+    compaction_summary_tokens: int = Field(default=2000, ge=16)
     window_threshold_ratio: float = 0.4
     max_turns_before_window: int = 50
+
+    @field_validator("compaction_trigger_tokens", "compaction_input_tokens", "compaction_summary_tokens", mode="before")
+    @classmethod
+    def _integer_token_budget(cls, value):
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+            return int(value)
+        if type(value) is not int:
+            raise ValueError("compaction token budgets must be integers")
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _deprecated_turn_settings(cls, value):
+        if isinstance(value, dict) and {"window_threshold_ratio", "max_turns_before_window"} & value.keys():
+            warnings.warn("session turn/character compaction triggers are deprecated and ignored; use compaction_trigger_tokens", DeprecationWarning, stacklevel=2)
+        return value
+
+    @model_validator(mode="after")
+    def _compaction_headroom(self):
+        if int(self.compaction_trigger_tokens * self.compaction_target_ratio) <= self.compaction_summary_tokens + 32:
+            raise ValueError("compaction target must exceed summary budget plus 32 tokens of framing")
+        if self.compaction_input_tokens <= self.compaction_summary_tokens + 256:
+            raise ValueError("compaction input budget must exceed summary budget plus prompt overhead")
+        return self
 
 
 class EngramConfig(BaseModel):
@@ -314,6 +396,7 @@ def load_config(
     path: str | Path | None = None,
     *,
     enforce_no_placeholders: bool = True,
+    env_file: str | Path | None = None,
 ) -> EngramConfig:
     """Load config.yaml with env interpolation.
 
@@ -327,7 +410,13 @@ def load_config(
     if not path.exists():
         raise FileNotFoundError(f"config not found: {path}")
     raw = yaml.safe_load(path.read_text())
-    resolved = _interpolate(raw)
+    env = configuration_environment(path, env_file=env_file)
+    resolved = _interpolate(raw, env)
+    if raw.get("_benchmark_config_frozen") is True:
+        if not str(env.get("LOCOMO_PROJECT", "")).startswith("engram-lifecycle-"):
+            raise ValueError("frozen benchmark configuration requires an isolated LoCoMo project")
+    else:
+        resolved = apply_config_environment(resolved, env)
     cfg = EngramConfig.model_validate(resolved)
     if enforce_no_placeholders:
         placeholders = _detect_placeholders(cfg)

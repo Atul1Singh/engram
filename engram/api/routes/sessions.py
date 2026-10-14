@@ -55,12 +55,8 @@ class CompactResponse(BaseModel):
 
 
 def _manager(state: AppState) -> SessionManager:
-    return SessionManager(
-        state.session_cache,
-        window_threshold_ratio=state.cfg.session.window_threshold_ratio,
-        max_turns_before_window=state.cfg.session.max_turns_before_window,
-        session_ttl_minutes=state.cfg.session.timeout_minutes,
-    )
+    from engram.deps import make_session_manager
+    return make_session_manager(state)
 
 
 @router.post("", response_model=CreateResponse, status_code=201)

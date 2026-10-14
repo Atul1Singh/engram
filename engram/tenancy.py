@@ -287,17 +287,7 @@ class TenantRegistry:
         """
         existing = self.get(DEFAULT_TENANT_ID)
         if existing is not None:
-            if legacy_api_key:
-                digest = hash_key(legacy_api_key)
-                if digest not in existing.api_key_hashes:
-                    existing.api_key_hashes.append(digest)
-                    self._save(existing)
-                    conn = self._conn()
-                    conn.execute(
-                        "INSERT INTO api_keys (key_hash, tenant_id) VALUES (?, ?) "
-                        "ON CONFLICT(key_hash) DO NOTHING",
-                        (digest, DEFAULT_TENANT_ID),
-                    )
+            # Bootstrap once: a revoked config key must stay revoked on restart.
             return existing
         tenant = Tenant(
             tenant_id=DEFAULT_TENANT_ID,

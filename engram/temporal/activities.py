@@ -12,6 +12,7 @@ from typing import Any, cast
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from engram.consolidation.canonical import OverviewInputBudgetError
 from engram.consolidation.reconciliation import (
     ReconciliationContext,
     run_stale_overview_scan,
@@ -23,6 +24,7 @@ from engram.consolidation.worker import (
 )
 from engram.decay import run_daily
 from engram.deps import get_state, make_ingest_context
+from engram.ingest.provenance import source_context, validate_extraction
 from engram.ingest.worker import _call_extract, _call_gate, _turn_pair, process_event
 from engram.models.core import CoreModelError
 from engram.models.request_context import model_request_session
@@ -107,10 +109,7 @@ def _recover_profile_entry_extraction(
             "with resolved_text (string), l0_abstract (string), and triplets (array). Each "
             "triplet must contain subject, relation, object, and confidence. Return JSON only."
         ),
-        user_prompt=(
-            f"User: {recovered_pair['user']}\n"
-            f"Assistant: {recovered_pair['assistant']}"
-        ),
+        user_prompt=(f"User: {recovered_pair['user']}\nAssistant: {recovered_pair['assistant']}"),
         max_tokens=1200,
         temperature=0.0,
     )
@@ -176,14 +175,18 @@ def _reuse_session_profile_extraction(
     session_id = event.get("session_id")
     if signature is None or not session_id:
         return None
-    rows = state.control_plane.get_conn().execute(
-        "SELECT e.event_id, e.payload AS event_payload, a.payload AS extraction_payload "
-        "FROM events e JOIN ingest_artifacts a ON a.tenant_id = e.tenant_id "
-        "AND a.event_id = e.event_id AND a.artifact_type = 'EXTRACTION' "
-        "AND a.artifact_key = 'extract-v1' WHERE e.tenant_id = ? "
-        "AND e.session_id = ? AND e.event_id <> ? ORDER BY e.created_at LIMIT 200",
-        (tenant_id, str(session_id), event_id),
-    ).fetchall()
+    rows = (
+        state.control_plane.get_conn()
+        .execute(
+            "SELECT e.event_id, e.payload AS event_payload, a.payload AS extraction_payload "
+            "FROM events e JOIN ingest_artifacts a ON a.tenant_id = e.tenant_id "
+            "AND a.event_id = e.event_id AND a.artifact_type = 'EXTRACTION' "
+            "AND a.artifact_key = 'extract-v1' WHERE e.tenant_id = ? "
+            "AND e.session_id = ? AND e.event_id <> ? ORDER BY e.created_at LIMIT 200",
+            (tenant_id, str(session_id), event_id),
+        )
+        .fetchall()
+    )
     for row in rows:
         source_payload = row.get("event_payload")
         extraction_payload = row.get("extraction_payload")
@@ -202,9 +205,7 @@ def _reuse_session_profile_extraction(
         if _profile_entry_signature(source_pair) != signature:
             continue
         reused = dict(extraction_payload)
-        reused["resolved_text"] = (
-            f"User: {turn_pair['user']}\nAssistant: {turn_pair['assistant']}"
-        )
+        reused["resolved_text"] = f"User: {turn_pair['user']}\nAssistant: {turn_pair['assistant']}"
         reused["extractor_version"] = "extract-v2-session-reuse"
         reused["recovery_policy"] = "same-session-profile-signature-v1"
         reused["reused_from_event_id"] = str(row["event_id"])
@@ -508,8 +509,18 @@ def _neo4j_properties(value: Mapping[str, Any]) -> dict[str, Any]:
     return allowed
 
 
-def _memory_projection_properties(projection: Mapping[str, Any], state: Any) -> dict[str, Any]:
-    props = _projection_properties(projection)
+def _memory_projection_properties(
+    projection: Mapping[str, Any], state: Any, *, include_embedding: bool = True
+) -> dict[str, Any]:
+    from engram.storage.lexical import projection_text
+
+    node_properties = projection.get("node_properties")
+    props = (
+        _neo4j_properties(node_properties)
+        if isinstance(node_properties, Mapping)
+        else _projection_properties(projection)
+    )
+    props["search_text"] = projection_text(projection)
     canonical_uri = props.get("canonical_uri")
     if canonical_uri:
         props["source_uri"] = canonical_uri
@@ -525,10 +536,36 @@ def _memory_projection_properties(projection: Mapping[str, Any], state: Any) -> 
         abstract = version_props.get("abstract") or str(version_props.get("body") or "")[:500]
         if abstract:
             props["l0_abstract"] = abstract
-            props["l0_embedding"] = state.embed.embed(str(abstract)[:2000])
+            props["l0_embedding"] = (
+                state.embed.embed(str(abstract)[:2000]) if include_embedding else None
+            )
         props["current_version_id"] = version_props.get("id")
         props["version_number"] = version_props.get("version_number")
     return props
+
+
+def _publish_memory_projection(
+    neo4j: Any,
+    projection: Mapping[str, Any],
+    state: Any,
+    *,
+    memory_id: str,
+    revision: int,
+    tenant_id: str,
+) -> Any:
+    # Publish lexical text first. An embedding outage must not prevent a
+    # committed correction becoming lexically discoverable. The pending
+    # dispatch still retries vector generation durably.
+    properties = _memory_projection_properties(projection, state, include_embedding=False)
+    result = neo4j.upsert_memory_projection(
+        memory_id=memory_id, revision=revision, properties=properties, tenant_id=tenant_id
+    )
+    if properties.get("l0_abstract") and getattr(state, "embed", None) is not None:
+        properties["l0_embedding"] = state.embed.embed(str(properties["l0_abstract"])[:2000])
+        result = neo4j.upsert_memory_projection(
+            memory_id=memory_id, revision=revision, properties=properties, tenant_id=tenant_id
+        )
+    return result
 
 
 @activity.defn(name="engram.project_neo4j")
@@ -601,6 +638,8 @@ def project_neo4j_activity(dispatch_id: str) -> str:
         is_delete = operation in {"DELETE", "REMOVE"} or (
             bool(claim_id) and claim_status != "ACTIVE"
         )
+        if not claim_id and (projection.get("node_properties") or {}).get("status") == "DELETED":
+            is_delete = True
         is_hierarchy = (
             aggregate_type == "HIERARCHY"
             or operation in {"UPSERT_HIERARCHY", "UPSERT_CONTAINS"}
@@ -669,6 +708,22 @@ def project_neo4j_activity(dispatch_id: str) -> str:
                         properties=_projection_properties(projection),
                         tenant_id=tenant_id,
                     )
+            # A relationship correction changes its subject's lexical text
+            # too. Hydrated node revision fences late projection attempts.
+            if memory_id and isinstance(projection.get("node_properties"), Mapping):
+                if projection["node_properties"].get("status") == "DELETED":
+                    neo4j.delete_memory_projection(
+                        memory_id=str(memory_id), revision=revision, tenant_id=tenant_id
+                    )
+                else:
+                    _publish_memory_projection(
+                        neo4j,
+                        projection,
+                        state,
+                        memory_id=str(memory_id),
+                        revision=revision,
+                        tenant_id=tenant_id,
+                    )
         else:
             if not memory_id:
                 raise ApplicationError(
@@ -683,10 +738,12 @@ def project_neo4j_activity(dispatch_id: str) -> str:
                     tenant_id=tenant_id,
                 )
             else:
-                result = neo4j.upsert_memory_projection(
+                result = _publish_memory_projection(
+                    neo4j,
+                    projection,
+                    state,
                     memory_id=str(memory_id),
                     revision=revision,
-                    properties=_memory_projection_properties(projection, state),
                     tenant_id=tenant_id,
                 )
         if (
@@ -952,7 +1009,12 @@ def canonical_gate_activity(
                     type="InvalidCanonicalEvent",
                     non_retryable=True,
                 )
-            if bool(payload.get("force_store")):
+            if payload.get("source_policy") == "user-only-v1":
+                from engram.ingest.user_memory import gate_user_message
+
+                with model_request_session(event.get("session_id") or event_id):
+                    gate = gate_user_message(state.core, _turn_pair(dict(payload))["user"])
+            elif bool(payload.get("force_store")):
                 # Explicit operator/API intent is authoritative. This is
                 # especially useful for synthetic/reference corpora and saves
                 # a model call without weakening extraction validation.
@@ -1020,6 +1082,16 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
             )
         model_context = SimpleNamespace(cfg=state.cfg, core=state.core)
         extraction = existing_extraction
+        if extraction is None and payload.get("source_policy") == "user-only-v1":
+            from engram.ingest.user_memory import extract_user_message
+
+            try:
+                with model_request_session(event.get("session_id") or event_id):
+                    extraction = extract_user_message(state.core, _turn_pair(dict(payload))["user"])
+            except ValueError as err:
+                raise ApplicationError(
+                    str(err), type="UngroundedUserExtraction", non_retryable=True
+                ) from err
         if extraction is None:
             turn_pair = _turn_pair(dict(payload))
             combined_text = "\n".join(turn_pair.values())
@@ -1052,7 +1124,11 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
                             cast(Any, model_context),
                             turn_pair,
                             session_context=payload.get("session_context"),
+                            **({"source_context": source_context(payload)}
+                               if getattr(getattr(state.cfg, "canonical_memory", None), "evidence_mode", "legacy") == "enforce" else {}),
                         )
+                except ValueError as err:
+                    raise ApplicationError(str(err), type="UngroundedExtraction", non_retryable=True) from err
                 except CoreModelError as err:
                     if _EMPTY_MODEL_OUTPUT not in str(err) or not profile_recovery_applicable:
                         raise
@@ -1069,6 +1145,11 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
                 non_retryable=True,
             )
         extractor_version = str(extraction.get("extractor_version") or "extract-v2")
+        if getattr(getattr(state.cfg, "canonical_memory", None), "evidence_mode", "legacy") == "enforce":
+            try:
+                extraction = validate_extraction(extraction, source_context(payload))
+            except ValueError as error:
+                raise ApplicationError(str(error), type="UngroundedExtraction", non_retryable=True) from error
         if existing_extraction is None:
             _store_canonical_artifact(
                 repository,
@@ -1241,6 +1322,7 @@ def process_consolidation_activity(task_id: str) -> str:
     with state.control_plane.transaction() as conn:
         row = conn.execute(
             "UPDATE consolidation_tasks SET status = 'PROCESSING', "
+            "processing_generation = requested_generation, "
             "started_at = coalesce(started_at, CURRENT_TIMESTAMP), "
             "retry_count = CASE WHEN status = 'PROCESSING' "
             "THEN retry_count + 1 ELSE retry_count END, error_message = NULL "
@@ -1293,17 +1375,18 @@ def process_consolidation_activity(task_id: str) -> str:
             embed=state.embed,
             overview_cache=state.overview_cache,
             memory_repository=getattr(state, "memory_repository", None),
+            session_cache=getattr(state, "session_cache", None),
         )
         _dispatch(ctx, task)
-        with state.control_plane.transaction() as conn:
-            conn.execute(
-                "UPDATE consolidation_tasks SET status = 'COMPLETE', "
-                "completed_at = CURRENT_TIMESTAMP, error_message = NULL "
-                "WHERE task_id = ?",
-                (task_id,),
-            )
         if isinstance(state.control_plane, PostgresStore):
-            state.control_plane.mark_aggregate_dispatches_complete("CONSOLIDATION", task_id)
+            state.control_plane.finish_consolidation_task(task_id, task["processing_generation"])
+        else:
+            with state.control_plane.transaction() as conn:
+                conn.execute(
+                    "UPDATE consolidation_tasks SET status = 'COMPLETE', "
+                    "completed_at = CURRENT_TIMESTAMP, error_message = NULL WHERE task_id = ?",
+                    (task_id,),
+                )
     except Exception as err:
         # Keep PROCESSING so a Temporal retry can reclaim the same durable
         # task after an exception or worker crash. The previous code treated
@@ -1319,6 +1402,10 @@ def process_consolidation_activity(task_id: str) -> str:
                 str(err),
                 type="UnknownConsolidationTaskType",
                 non_retryable=True,
+            ) from err
+        if isinstance(err, OverviewInputBudgetError):
+            raise ApplicationError(
+                str(err), type="OverviewInputBudgetExceeded", non_retryable=True
             ) from err
         raise
     finally:
@@ -1354,6 +1441,21 @@ def run_reconciliation_activity() -> dict[str, int]:
     try:
         activity.heartbeat("starting reconciliation")
         result = state.control_plane.repair_dispatches()
+        if state.cfg.canonical_memory.recover_transient_failures:
+            from engram.models.budget import provider_recovered_at
+
+            healthy_at = provider_recovered_at(state.core)
+            result["provider_event_recoveries"] = (
+                sum(state.control_plane.retry_recovered_provider_events(
+                    tenant_id=tenant.tenant_id, healthy_at=healthy_at, limit=200
+                ) for tenant in state.tenant_registry.list() if tenant.status == "ACTIVE")
+                if healthy_at is not None else 0
+            )
+        if state.cfg.canonical_memory.enabled and state.memory_repository is not None:
+            result["canonical_projection_repairs"] = sum(
+                state.memory_repository.repair_projection_dispatches(tenant_id=tenant.tenant_id, limit=200)
+                for tenant in state.tenant_registry.list() if tenant.status == "ACTIVE"
+            )
         activity.heartbeat("reconciliation complete")
         return result
     finally:

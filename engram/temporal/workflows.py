@@ -44,6 +44,32 @@ _FAILURE_BOOKKEEPING_RETRY = RetryPolicy(
 )
 
 
+def ingestion_failure_summary(error: BaseException | None) -> str:
+    """Retain a typed transient provider cause through SDK/Temporal wrappers.
+
+    This is deterministic failure bookkeeping, not a retry decision. Permanent
+    non-retryable failures remain terminal. Recovery still requires observed
+    provider health, tenant scope, and the durable one-generation limit.
+    """
+    transient = {
+        "APITimeoutError",
+        "APIConnectionError",
+        "RateLimitError",
+        "InternalServerError",
+        "CircuitOpenError",
+    }
+    current = error
+    for _ in range(16):
+        if current is None or getattr(current, "non_retryable", False):
+            break
+        name = getattr(current, "type", None) or type(current).__name__
+        if name in transient:
+            message = str(current)
+            return (message if message.startswith(name + ":") else name + ": " + message)[:500]
+        current = getattr(current, "cause", None) or getattr(current, "__cause__", None)
+    return str(error)[:500]
+
+
 @workflow.defn(name="engram.ingest")
 class IngestWorkflow:
     @workflow.run
@@ -60,7 +86,12 @@ class IngestWorkflow:
             # never just in Temporal visibility history.
             await workflow.execute_activity(
                 "engram.mark_event_failed",
-                args=[event_id, str(err.cause)[:500]],
+                args=[
+                    event_id,
+                    ingestion_failure_summary(err.cause)
+                    if workflow.patched("provider-ingestion-failure-cause-v1")
+                    else str(err.cause)[:500],
+                ],
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=RetryPolicy(maximum_attempts=3),
             )
@@ -104,7 +135,13 @@ class CanonicalIngestWorkflow:
         except ActivityError as err:
             await workflow.execute_activity(
                 "engram.mark_canonical_ingest_failed",
-                args=[event_id, tenant_id, str(err.cause)[:500]],
+                args=[
+                    event_id,
+                    tenant_id,
+                    ingestion_failure_summary(err.cause)
+                    if workflow.patched("provider-ingestion-failure-cause-v1")
+                    else str(err.cause)[:500],
+                ],
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=RetryPolicy(maximum_attempts=3),
             )

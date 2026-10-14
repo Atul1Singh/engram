@@ -38,6 +38,7 @@ class ConsolidationContext:
     embed: EmbeddingService
     overview_cache: object | None = None
     memory_repository: MemoryRepository | None = None
+    session_cache: Any = None
 
 
 def _next_task(control_plane: PostgresStore) -> dict | None:
@@ -77,7 +78,7 @@ def process_one(ctx: ConsolidationContext) -> bool:
         return False
     try:
         _dispatch(ctx, task)
-        _complete_task(ctx.control_plane, task["task_id"], "COMPLETE")
+        ctx.control_plane.finish_consolidation_task(task["task_id"], task["requested_generation"])
     except Exception as err:
         log.exception("consolidation task %s failed", task["task_id"])
         _complete_task(ctx.control_plane, task["task_id"], "FAILED", str(err))
@@ -87,6 +88,30 @@ def process_one(ctx: ConsolidationContext) -> bool:
 def _dispatch(ctx: ConsolidationContext, task: dict) -> None:
     t = task["task_type"]
     node_id = task["node_id"]
+    if t == "SESSION_COMPACT":
+        from types import SimpleNamespace
+
+        from engram.deps import make_session_manager
+        from engram.session.manager import SessionState, compact_session
+        from engram.storage.redis_cache import SessionCache
+        from engram.tenancy import Tenant, TenantQuotas, get_current_tenant, set_current_tenant
+        previous = get_current_tenant()
+        tid = str(task.get("tenant_id") or "_default")
+        set_current_tenant(Tenant(tid, tid, [], TenantQuotas(), "ACTIVE"))
+        try:
+            cache = ctx.session_cache or SessionCache(ctx.cfg.session_cache,
+                default_ttl_seconds=ctx.cfg.session.timeout_minutes * 60)
+            manager = make_session_manager(SimpleNamespace(cfg=ctx.cfg, session_cache=cache,
+                                                           control_plane=ctx.control_plane))
+            # A delayed cache fill may race with accepted-turn invalidation.
+            # Queue decisions must use the durable snapshot, not cached state.
+            payload = ctx.control_plane.get_session_state(node_id, tenant_id=tid)
+            state = SessionState.from_payload(payload) if payload else manager.get(node_id)
+            if state is not None and state.status in {"ACTIVE", "WINDOWED"} and manager.needs_compaction(state):
+                compact_session(manager, state, ctx.core, ctx.control_plane, tenant_id=tid)
+        finally:
+            set_current_tenant(previous)
+        return
     if ctx.cfg.canonical_memory.enabled:
         from engram.consolidation.canonical import consolidate_overview, unmerge_entity
 

@@ -11,7 +11,9 @@ config = context.config
 dsn = os.environ.get("ENGRAM_DATABASE_URL")
 if not dsn:
     raise RuntimeError("ENGRAM_DATABASE_URL is required for Postgres migrations")
-config.set_main_option("sqlalchemy.url", dsn.replace("postgresql://", "postgresql+psycopg://", 1))
+config.set_main_option(
+    "sqlalchemy.url", dsn.replace("postgresql://", "postgresql+psycopg://", 1).replace("%", "%%")
+)
 
 
 def run_migrations_online() -> None:

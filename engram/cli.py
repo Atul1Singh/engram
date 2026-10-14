@@ -82,6 +82,26 @@ def cmd_rebuild_kg(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backfill_search(args: argparse.Namespace) -> int:
+    from engram.config import get_config
+    from engram.search_backfill import backfill_search
+    from engram.storage import build_control_plane_store
+    from engram.storage.memory_repository import MemoryRepository
+
+    cfg = get_config()
+    if not cfg.canonical_memory.enabled:
+        raise ValueError("search backfill requires canonical memory mode")
+    store = build_control_plane_store(cfg)
+    try:
+        result = backfill_search(
+            MemoryRepository(store), tenant_id=args.tenant, cursor=args.cursor, limit=args.limit
+        )
+        print(json.dumps(result, indent=2))
+    finally:
+        store.close()
+    return 0
+
+
 def cmd_decay(_args: argparse.Namespace) -> int:
     from engram.decay import run_daily
 
@@ -264,6 +284,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("health", help="Print component readiness")
     sub.add_parser("smoke", help="Run an end-to-end ingest + query test")
     sub.add_parser("rebuild-kg", help="Rebuild Neo4j from canonical PostgreSQL")
+    search_backfill = sub.add_parser(
+        "backfill-search", help="Queue one tenant-scoped page of lexical projections"
+    )
+    search_backfill.add_argument("--tenant", required=True)
+    search_backfill.add_argument("--cursor", default=None)
+    search_backfill.add_argument("--limit", type=int, default=100)
     sub.add_parser("decay", help="Run the daily decay pass (§10.3)")
     sub.add_parser("migrate", help="Apply PostgreSQL control-plane Alembic migrations")
     sub.add_parser("postgres-migrate", help="Alias for the PostgreSQL migration command")
@@ -315,6 +341,7 @@ def main(argv: list[str] | None = None) -> int:
         "health": cmd_health,
         "smoke": cmd_smoke,
         "rebuild-kg": cmd_rebuild_kg,
+        "backfill-search": cmd_backfill_search,
         "decay": cmd_decay,
         "migrate": cmd_migrate,
         "postgres-migrate": cmd_migrate,
