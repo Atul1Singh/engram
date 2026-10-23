@@ -126,6 +126,7 @@ def _dispatch(ctx: ConsolidationContext, task: dict) -> None:
                 cfg=ctx.cfg.consolidation,
                 tenant_id=tenant_id,
                 overview_cache=ctx.overview_cache,
+                model_cfg=ctx.cfg.core_model,
             )
             return
         if t == "UNMERGE_CANONICAL":

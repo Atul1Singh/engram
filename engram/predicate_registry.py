@@ -285,7 +285,10 @@ def normalize_extracted_triplets(
             candidate["conflict_policy"] = typed.policy.conflict_policy.value
             candidate["typed"] = True
             if typed.object_type is ObjectType.ENTITY:
-                candidate["object"] = typed.value
+                candidate["object"] = (
+                    {**dict(raw_object), "name": typed.value}
+                    if isinstance(raw_object, Mapping) and len(pieces) == 1 else typed.value
+                )
                 candidate.pop("object_value", None)
             else:
                 candidate["object_value"] = typed.value

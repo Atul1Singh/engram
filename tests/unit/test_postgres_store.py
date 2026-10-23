@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from engram.storage.idempotency import IdempotencyConflictError
 from tests.postgres_support import PostgresTestStore
 
 
@@ -57,6 +60,68 @@ def test_record_event_idempotency_is_tenant_scoped(tmp_path: Path):
     assert is_new_a_dup is False
     assert eid_a_dup == eid_a
     assert store.get_event(eid_a, tenant_id="tenant-b") is None
+
+
+def test_strict_retry_rejects_changed_payload_and_remains_tenant_scoped():
+    store = PostgresTestStore()
+    args = dict(
+        pair_id="key", session_id=None, source="client", event_type="INGEST",
+        require_matching_payload=True,
+    )
+    first, _ = store.record_event(**args, payload={"fact": "Alice"}, tenant_id="a")
+    with pytest.raises(IdempotencyConflictError):
+        store.record_event(**args, payload={"fact": "Bob"}, tenant_id="a")
+    second, is_new = store.record_event(**args, payload={"fact": "Bob"}, tenant_id="b")
+    assert is_new and second != first
+    assert store.get_event(first)["payload"] == {"fact": "Alice"}
+
+
+def test_concurrent_keyed_requests_create_one_event_and_dispatch():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = PostgresTestStore()
+    barrier = Barrier(6)
+
+    def submit(_):
+        barrier.wait(timeout=10)
+        return store.record_event(
+            pair_id="concurrent-key", session_id=None, source="client", event_type="INGEST",
+            payload={"fact": "Alice"}, require_matching_payload=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(submit, range(6)))
+    assert len({event_id for event_id, _ in results}) == 1
+    assert sum(is_new for _, is_new in results) == 1
+    assert len(store.get_conn().execute("SELECT * FROM workflow_dispatches").fetchall()) == 1
+
+
+def test_concurrent_key_reuse_with_different_payload_rejects_losing_request():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = PostgresTestStore()
+    barrier = Barrier(2)
+
+    def submit(fact):
+        barrier.wait(timeout=10)
+        try:
+            event_id, _ = store.record_event(
+                pair_id="concurrent-key", session_id=None, source="client", event_type="INGEST",
+                payload={"fact": fact}, require_matching_payload=True,
+            )
+            return event_id, fact
+        except IdempotencyConflictError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ["Alice", "Bob"]))
+    accepted = [result for result in results if result is not None]
+    assert len(accepted) == 1
+    event_id, fact = accepted[0]
+    assert store.get_event(event_id)["payload"] == {"fact": fact}
+    assert len(store.get_conn().execute("SELECT * FROM workflow_dispatches").fetchall()) == 1
 
 
 def test_event_lifecycle(tmp_path: Path):

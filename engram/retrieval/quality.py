@@ -141,7 +141,7 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
                 all_items.extend(canonical_items(rows, tenant))
                 md.candidates_discovered += count
                 trace["records"] = len(rows)
-                if name == "semantic_memory_search":
+                if name in {"facts_search", "semantic_memory_search"}:
                     trace.update(tools.diagnostics)
                 # Retain deterministic conflict detection outside model control.
                 checked = (ctx.evidence_gate or EvidenceGate()).assess(plan, verified)

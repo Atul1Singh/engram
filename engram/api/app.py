@@ -33,6 +33,7 @@ from engram.admin import routes as admin_ui_routes
 from engram.api import schemas
 from engram.api.auth import AuthDep
 from engram.api.body_limit import BodySizeLimitMiddleware
+from engram.api.ingestion import accept_ingest
 from engram.api.rate_limit import RateLimitMiddleware
 from engram.api.request_id import RequestIdMiddleware
 from engram.api.routes import (
@@ -76,7 +77,6 @@ from engram.logging_setup import configure_logging
 from engram.resilience import breaker_snapshot
 from engram.retrieval.orchestrator import run_query
 from engram.tracing import configure_tracing
-from engram.uri import pair_id as pair_id_fn
 
 log = logging.getLogger(__name__)
 
@@ -361,24 +361,7 @@ def ingest(req: schemas.IngestRequest) -> JSONResponse:
     state = get_state()
     tid = current_tenant_id()
     _check_backpressure(state, tenant_id=tid)
-    pair = req.effective_pair()
-    user_idx = pair.user.turn_idx or 0
-    asst_idx = pair.assistant.turn_idx or (user_idx + 1)
-    pid = pair_id_fn(req.session_id or "stateless", user_idx, asst_idx)
-    event_id, _ = state.control_plane.record_event(
-        pair_id=pid,
-        session_id=req.session_id,
-        source=req.source,
-        event_type="INGEST",
-        payload=req.model_dump(),
-        tenant_id=tid,
-    )
-    response = schemas.IngestResponse(
-        event_id=event_id,
-        pair_id=pid,
-        status="RECEIVED",
-        projection_status="PENDING",
-    )
+    response = accept_ingest(state, req, tenant_id=tid)
     return JSONResponse(content=response.model_dump(), status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -396,27 +379,9 @@ def ingest_batch(batch: list[schemas.IngestRequest]) -> JSONResponse:
     tid = current_tenant_id()
     _check_backpressure(state, tenant_id=tid)
     results: list[dict[str, Any]] = []
-    for req in batch:
-        pair = req.effective_pair()
-        user_idx = pair.user.turn_idx or 0
-        asst_idx = pair.assistant.turn_idx or (user_idx + 1)
-        pid = pair_id_fn(req.session_id or "stateless", user_idx, asst_idx)
-        event_id, _ = state.control_plane.record_event(
-            pair_id=pid,
-            session_id=req.session_id,
-            source=req.source,
-            event_type="INGEST",
-            payload=req.model_dump(),
-            tenant_id=tid,
-        )
-        results.append(
-            {
-                "event_id": event_id,
-                "pair_id": pid,
-                "status": "RECEIVED",
-                "projection_status": "PENDING",
-            }
-        )
+    with state.control_plane.transaction():
+        for req in batch:
+            results.append(accept_ingest(state, req, tenant_id=tid).model_dump())
     return JSONResponse(content=results, status_code=status.HTTP_202_ACCEPTED)
 
 

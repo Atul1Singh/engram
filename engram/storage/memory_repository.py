@@ -30,8 +30,18 @@ from typing import Any, Literal, Protocol, cast
 from pydantic import BaseModel, ConfigDict, field_validator
 from pydantic import Field as PydanticField
 
+from engram.ingest.claim_verification import (
+    accepted_claims,
+    original_source_text,
+    verification_binding,
+    verified_abstract,
+)
+from engram.ingest.claim_verification import (
+    verification_artifact_key as claim_verification_artifact_key,
+)
 from engram.predicate_registry import normalize_claim_value
 from engram.storage.canonical_schema import schema_statements
+from engram.storage.idempotency import payload_fingerprint
 from engram.tenancy import DEFAULT_TENANT_ID
 
 JsonValue = Any
@@ -946,6 +956,14 @@ class MemoryRepository:
 
             for statement in OVERVIEW_SCHEMA:
                 conn.execute(statement)
+            from engram.storage.overview_policy_schema import OVERVIEW_POLICY_SCHEMA
+
+            for statement in OVERVIEW_POLICY_SCHEMA:
+                conn.execute(statement)
+            from engram.storage.ingestion_policy_schema import INGESTION_POLICY_SCHEMA
+
+            for statement in INGESTION_POLICY_SCHEMA:
+                conn.execute(statement)
 
     initialize_schema = ensure_schema
 
@@ -1374,6 +1392,9 @@ class MemoryRepository:
         gate: Mapping[str, JsonValue] | None = None,
         extraction: Mapping[str, JsonValue] | None = None,
         tenant_id: str | None = None,
+        verification_policy: str | None = None,
+        verification_artifact_key: str | None = None,
+        processing_artifact_keys: Mapping[str, str] | None = None,
     ) -> dict[str, JsonValue]:
         """Commit one gated conversation into canonical PostgreSQL state.
 
@@ -1463,7 +1484,12 @@ class MemoryRepository:
             if event_row is None:
                 raise MemoryNotFoundError(f"event {event_key} not found for tenant {tenant}")
             event_payload = _json_object(event_row.get("payload"))
-            gate_payload = dict(gate or artifact_payload(conn, "gate-v1") or {})
+            keys = dict(processing_artifact_keys or {stage: stage + "-v1" for stage in ("gate", "extract", "typed")})
+            if processing_artifact_keys is not None:
+                plan = artifact_payload(conn, "processing-plan-v1")
+                if not plan or plan.get("keys") != keys or plan.get("source_hash") != payload_fingerprint(event_payload):
+                    raise InvalidClaimError("processing artifacts do not match the pinned source policy")
+            gate_payload = dict(gate or artifact_payload(conn, keys["gate"]) or {})
             if "store" not in gate_payload:
                 raise ValueError("canonical gate result is missing store")
 
@@ -1475,8 +1501,8 @@ class MemoryRepository:
                 payload={
                     "event_id": event_key,
                     "session_id": event_row.get("session_id"),
-                    "gate_artifact_key": "gate-v1",
-                    "extraction_artifact_key": "extract-v1",
+                    "gate_artifact_key": keys["gate"],
+                    "extraction_artifact_key": keys["extract"],
                 },
             )
             if not created and mutation.status == "APPLIED":
@@ -1492,11 +1518,17 @@ class MemoryRepository:
                 replay_result["replayed"] = True
                 replay_result["mutation_id"] = str(mutation.id)
                 return replay_result
+            from engram.ingest.reprocessing import promote_reprocessing
+
+            retirement_dispatches = promote_reprocessing(
+                self, conn, tenant=tenant, event_id=event_key, payload=event_payload,
+            )
             if not bool(gate_payload.get("store")):
                 skip_result: dict[str, JsonValue] = {
                     "event_id": event_key,
                     "status": "GATED_SKIP",
                     "reason": str(gate_payload.get("reason") or "gate declined"),
+                    "dispatch_ids": retirement_dispatches,
                 }
                 self._complete_mutation_in_tx(conn, mutation, result=skip_result)
                 conn.execute(
@@ -1509,14 +1541,43 @@ class MemoryRepository:
                 skip_result["replayed"] = False
                 return skip_result
 
-            extraction_payload = dict(extraction or artifact_payload(conn, "extract-v1") or {})
+            extraction_payload = dict(extraction or artifact_payload(conn, keys["extract"]) or {})
             raw_triplets = extraction_payload.get("triplets")
             if not isinstance(raw_triplets, list):
                 raise ValueError("canonical extraction result must contain a triplets list")
             triplets = [dict(item) for item in raw_triplets if isinstance(item, Mapping)]
             if len(triplets) != len(raw_triplets):
                 raise ValueError("canonical extraction triplets must be objects")
-            turn_pair = event_payload.get("turn_pair")
+            candidate_indices = list(range(len(triplets)))
+            verification_metadata: dict[str, JsonValue] = {}
+            verification_summary: dict[str, JsonValue] | None = None
+            if verification_policy is not None or verification_artifact_key is not None:
+                if not verification_policy or not verification_artifact_key:
+                    raise InvalidClaimError("canonical commit requires a matching claim verification artifact")
+                if extraction_payload.get("normalization_stage") != "typed-v1" or any(
+                    item.get("typed") is not True for item in triplets
+                ):
+                    raise InvalidClaimError("claim verification requires final normalized candidates")
+                binding = verification_binding(
+                    tenant_id=tenant, event_id=event_key, payload=event_payload,
+                    extraction=extraction_payload, policy=verification_policy,
+                )
+                if verification_artifact_key != claim_verification_artifact_key(binding):
+                    raise InvalidClaimError("claim verification artifact is bound to different input or policy")
+                report = artifact_payload(conn, verification_artifact_key)
+                if report is None:
+                    raise InvalidClaimError("claim verification artifact is missing")
+                triplets = accepted_claims(report, binding=binding, extraction=extraction_payload)
+                candidate_indices = [item["claim_index"] for item in report["reviews"]
+                                     if item["disposition"] == "ACCEPTED"]
+                verification_metadata = {
+                    "claim_verification_artifact_key": verification_artifact_key,
+                    "claim_verification_policy": verification_policy,
+                }
+                verification_summary = {
+                    **report["counts"], "policy": verification_policy, "artifact_key": verification_artifact_key,
+                }
+            turn_pair = event_payload.get("turn_pair") or event_payload.get("turn_group")
             if not isinstance(turn_pair, Mapping):
                 turn_pair = {}
             user_turn = turn_pair.get("user")
@@ -1533,143 +1594,107 @@ class MemoryRepository:
             )
             resolved_text = str(extraction_payload.get("resolved_text") or "").strip()
             body = resolved_text or f"User: {user_text}\nAssistant: {assistant_text}".strip()
+            if verification_policy is not None:
+                body = original_source_text(event_payload)
             if not body:
                 raise ValueError("canonical extraction produced an empty conversation body")
             abstract = str(extraction_payload.get("l0_abstract") or body[:200])
+            if verification_policy is not None:
+                abstract = verified_abstract(triplets)
             extractor_version = str(extraction_payload.get("extractor_version") or "core-v2")
-            asserted_at = _datetime(event_row.get("created_at"), default=datetime.now(timezone.utc))
+            asserted_at = _datetime(
+                (event_payload.get("_reprocess") or {}).get("source_asserted_at") or event_row.get("created_at"),
+                default=datetime.now(timezone.utc),
+            )
 
             bound = MemoryRepository(
                 _BoundTransactionStore(conn, projection_task_queue=self.projection_task_queue),
                 default_tenant_id=self.default_tenant_id,
             )
 
-            def contextual_name_candidates(clean_name: str) -> list[MemoryNode]:
-                """Resolve a unique short/full-name expansion inside one session.
-
-                Exact aliases remain the primary identity rule.  This fallback
-                only relates ``Atul`` and ``Atul Singh`` when exactly one
-                session-local entity has the complementary alias form.  The
-                session boundary and ambiguity check prevent tenant-wide
-                first-name guesses from silently joining unrelated people.
-                """
-
-                session_id = event_row.get("session_id")
-                normalized = normalize_alias(clean_name)
-                parts = normalized.split()
-                if (
-                    not session_id
-                    or not parts
-                    or any(not part.replace("-", "").isalnum() for part in parts)
-                ):
-                    return []
-                if len(parts) == 1:
-                    alias_clause = "a.normalized_alias LIKE ?"
-                    alias_value = f"{parts[0]} %"
-                else:
-                    alias_clause = "a.normalized_alias = ?"
-                    alias_value = parts[0]
-                rows = conn.execute(
-                    "SELECT DISTINCT n.* FROM memory_nodes n "
-                    "JOIN entity_aliases a ON a.tenant_id = n.tenant_id "
-                    "AND a.entity_id = n.id "
-                    "WHERE n.tenant_id = ? AND n.memory_type = 'ENTITY' "
-                    "AND n.status = 'ACTIVE' AND "
-                    + alias_clause
-                    + " AND (n.origin_event_id = ? OR EXISTS ("
-                    "SELECT 1 FROM memory_evidence e "
-                    "WHERE e.tenant_id = n.tenant_id AND e.memory_id = n.id "
-                    "AND e.source_session_id = ?)) "
-                    "ORDER BY n.canonical_name NULLS LAST, n.id LIMIT 3",
-                    (tenant, alias_value, event_key, str(session_id)),
-                ).fetchall()
-                return [_node_from_row(row) for row in rows]
+            # Names are labels. Only caller bindings authorize cross-source reuse.
+            source_root = str((event_payload.get("_reprocess") or {}).get("root_event_id") or event_key)
+            identity_bindings: dict[str, Mapping[str, JsonValue]] = {}
+            for binding in event_payload.get("entity_bindings") or []:
+                if not isinstance(binding, Mapping):
+                    raise InvalidClaimError("invalid caller entity binding")
+                for label in [binding.get("name"), *(binding.get("aliases") or [])]:
+                    normalized_label = normalize_alias(str(label or "").replace("_", " "))
+                    if not normalized_label or (normalized_label in identity_bindings and identity_bindings[normalized_label] is not binding):
+                        raise InvalidClaimError("ambiguous caller entity binding")
+                    identity_bindings[normalized_label] = binding
 
             def resolve_entity(
-                value: JsonValue,
-                *,
-                explicit_id: JsonValue = None,
-                role: str,
+                value: JsonValue, *, explicit_id: JsonValue = None, role: str,
             ) -> MemoryNode:
                 ref, name = ref_parts(value)
+                clean_name = re.sub(r"_+", " ", str(name or ref or "")).strip()
+                binding = identity_bindings.get(normalize_alias(clean_name))
                 exact_ref = explicit_id if explicit_id is not None else ref
+                if binding is not None:
+                    exact_ref = binding.get("entity_id")
                 exact_id = _uuid(exact_ref)
+                if exact_ref is not None and exact_id is None:
+                    raise InvalidClaimError(f"{role} has an invalid explicit entity ID")
+                attributes = (value.get("attributes") or {}) if isinstance(value, Mapping) else {}
+                if not isinstance(attributes, Mapping) or len(attributes) > 20 or any(
+                    not isinstance(k, str) or not k.strip() or len(k) > 128
+                    or not isinstance(v, str) or not v.strip() or len(v) > 512
+                    for k, v in attributes.items()
+                ):
+                    raise InvalidClaimError(f"{role} has invalid distinguishing attributes")
+                if binding is not None:
+                    caller_attributes = dict(binding.get("attributes") or {})
+                    if any(key in caller_attributes and caller_attributes[key] != val for key, val in attributes.items()):
+                        raise InvalidClaimError(f"{role} extraction conflicts with caller identity attributes")
+                    attributes = {**attributes, **caller_attributes}
                 if exact_id is not None:
-                    node = bound._require_node(conn, tenant, exact_id)
-                    if node.memory_type != "ENTITY":
-                        raise InvalidClaimError(
-                            f"{role} reference {exact_id} is not an ENTITY memory"
-                        )
+                    node = bound._require_node(conn, tenant, exact_id, lock=True)
+                    if node.memory_type != "ENTITY" or node.status != "ACTIVE":
+                        raise InvalidClaimError(f"{role} explicit reference is not an active ENTITY")
                 else:
-                    raw_name = str(name or ref or "").strip()
-                    clean_name = re.sub(r"_+", " ", raw_name).strip()
                     if not clean_name:
                         raise InvalidClaimError(f"{role} entity name is empty")
-                    candidates = bound.resolve_entity_candidates(
-                        clean_name, tenant_id=tenant, limit=3
+                    identity_key = binding.get("identity_key") if binding else None
+                    identity = _deterministic_uuid(
+                        _MUTATION_NAMESPACE, tenant,
+                        "caller-entity-v2" if identity_key else "source-entity-v2",
+                        str(identity_key) if identity_key else source_root,
+                        "" if identity_key else normalize_alias(clean_name),
+                        "" if identity_key else payload_fingerprint(dict(attributes)),
                     )
-                    if len(candidates) > 1:
-                        raise MemoryRepositoryError(
-                            f"ambiguous {role} entity reference: {clean_name}"
-                        )
-                    if candidates:
-                        node = candidates[0]
-                    else:
-                        contextual = contextual_name_candidates(clean_name)
-                        if len(contextual) > 1:
-                            raise MemoryRepositoryError(
-                                f"ambiguous session-local {role} entity reference: {clean_name}"
-                            )
-                        if contextual:
-                            node = contextual[0]
-                        else:
-                            identity = _deterministic_uuid(
-                                _MUTATION_NAMESPACE,
-                                tenant,
-                                "conversation-entity",
-                                normalize_alias(clean_name),
-                            )
-                            node = bound.create_memory(
-                                memory_type="ENTITY",
-                                canonical_uri=f"mem://memory/{identity}",
-                                canonical_name=clean_name,
-                                memory_id=identity,
-                                origin_event_id=event_key,
-                                metadata={"source": "canonical-conversation"},
-                                tenant_id=tenant,
-                                emit_projection=False,
-                            )
-                display_name = re.sub(r"_+", " ", str(name or "")).strip()
-                current_name = str(node.canonical_name or "")
-
-                display_normalized = normalize_alias(display_name)
-                current_normalized = normalize_alias(current_name)
-                display_tokens = display_normalized.split()
-                current_tokens = current_normalized.split()
-                improves_spelling = display_normalized == current_normalized and sum(
-                    1 for token in display_name.split() if token[:1].isupper()
-                ) > sum(1 for token in current_name.split() if token[:1].isupper())
-                expands_short_name = (
-                    len(current_tokens) == 1
-                    and len(display_tokens) == 2
-                    and current_tokens[0] == display_tokens[0]
-                )
-                if display_name and (improves_spelling or expands_short_name):
-                    upgraded = conn.execute(
-                        "UPDATE memory_nodes SET canonical_name = ?, "
+                    node = bound.create_memory(
+                        memory_type="ENTITY", canonical_uri=f"mem://memory/{identity}",
+                        canonical_name=str(binding.get("name")) if binding else clean_name, memory_id=identity, origin_event_id=event_key,
+                        metadata={"source": "canonical-conversation", "identity_policy": "source-scoped-or-explicit-v2",
+                                  "identity_key": identity_key, "source_root": source_root,
+                                  "distinguishing_attributes": dict(attributes)},
+                        tenant_id=tenant, emit_projection=False,
+                    )
+                    if node.status == "HISTORICAL" and node.metadata.get("source_root") == source_root:
+                        restored = conn.execute(
+                            "UPDATE memory_nodes SET status = 'ACTIVE', revision = revision + 1, "
+                            "updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND id = ? RETURNING *",
+                            (tenant, node.id),
+                        ).fetchone()
+                        node = _node_from_row(restored)
+                node = bound._require_node(conn, tenant, node.id, lock=True)
+                known_attributes = dict(node.metadata.get("distinguishing_attributes") or {})
+                if any(key in known_attributes and known_attributes[key] != val for key, val in attributes.items()):
+                    raise InvalidClaimError(f"{role} conflicts with explicit entity attributes")
+                combined_attributes = {**known_attributes, **attributes}
+                if combined_attributes != known_attributes:
+                    updated = conn.execute(
+                        "UPDATE memory_nodes SET metadata = jsonb_set(metadata, '{distinguishing_attributes}', ?::jsonb), "
                         "revision = revision + 1, updated_at = CURRENT_TIMESTAMP "
                         "WHERE tenant_id = ? AND id = ? RETURNING *",
-                        (display_name, tenant, node.id),
+                        (json.dumps(combined_attributes), tenant, node.id),
                     ).fetchone()
-                    if upgraded is not None:
-                        node = _node_from_row(upgraded)
-                if name:
+                    node = _node_from_row(updated)
+                if clean_name:
                     bound.add_alias(
-                        entity_id=node.id,
-                        alias=name,
-                        source_event_id=event_key,
-                        metadata={"source": "canonical-conversation", "role": role},
-                        tenant_id=tenant,
+                        entity_id=node.id, alias=clean_name, source_event_id=event_key,
+                        metadata={"source": "canonical-conversation", "role": role}, tenant_id=tenant,
                     )
                 return node
 
@@ -1699,6 +1724,7 @@ class MemoryRepository:
                     "extractor": "core",
                     "extractor_version": extractor_version,
                     "event_id": event_key,
+                    **verification_metadata,
                 },
                 metadata={"source": "canonical-conversation"},
                 tenant_id=tenant,
@@ -1713,7 +1739,7 @@ class MemoryRepository:
                 extractor_version=extractor_version,
                 source_span={"kind": "conversation", "event_id": event_key},
                 source_text_hash=source_hash,
-                metadata={"stage": "episode"},
+                metadata={"stage": "episode", **verification_metadata},
                 idempotency_key=f"{event_key}:episode",
                 tenant_id=tenant,
             )
@@ -1721,7 +1747,7 @@ class MemoryRepository:
             affected_nodes: dict[uuid.UUID, MemoryNode] = {episode.id: episode}
             claims: list[MemoryClaim] = []
             entity_ids: set[uuid.UUID] = set()
-            for index, triplet in enumerate(triplets):
+            for index, triplet in zip(candidate_indices, triplets, strict=True):
                 raw_predicate = mapping_value(
                     triplet, "raw_predicate", "predicate", "relation", "property"
                 )
@@ -1832,6 +1858,7 @@ class MemoryRepository:
                         "predicate_policy_version": policy_version,
                         "source": "canonical-conversation",
                         "source_metadata": triplet.get("source_metadata") or {},
+                        **verification_metadata,
                         "source_turn_idx": user_turn.get("turn_idx", 0)
                         if isinstance(user_turn, Mapping)
                         else 0,
@@ -1895,6 +1922,7 @@ class MemoryRepository:
                         "predicate_policy_version": policy_version,
                         "raw_predicate": str(raw_predicate),
                         "source_metadata": triplet.get("source_metadata") or {},
+                        **verification_metadata,
                     },
                     idempotency_key=f"{event_key}:claim:{index}",
                     tenant_id=tenant,
@@ -1912,7 +1940,7 @@ class MemoryRepository:
             # entity mentioned by the event so the graph can be explored from
             # the episode instead of leaving the canonical nodes disconnected.
             hierarchy_ids: list[str] = []
-            dispatch_ids: list[str] = []
+            dispatch_ids: list[str] = list(retirement_dispatches)
             for position, entity_id in enumerate(sorted(entity_ids, key=str)):
                 edge = bound.add_hierarchy(
                     parent_id=episode.id,
@@ -1938,7 +1966,7 @@ class MemoryRepository:
                     dispatch_ids.append(str(hierarchy_dispatch["dispatch_id"]))
 
             entity_version_ids: list[str] = []
-            entity_body = resolved_text or body
+            entity_body = body if verification_policy is not None else resolved_text or body
             for entity_id in sorted(entity_ids, key=str):
                 entity = bound._require_node(conn, tenant, entity_id)
                 entity_version = bound.append_version(
@@ -1952,6 +1980,7 @@ class MemoryRepository:
                         "extractor_version": extractor_version,
                         "event_id": event_key,
                         "memory_type": "ENTITY",
+                        **verification_metadata,
                     },
                     metadata={
                         "source": "canonical-conversation",
@@ -1975,7 +2004,7 @@ class MemoryRepository:
                         "memory_id": str(entity.id),
                     },
                     source_text_hash=source_hash,
-                    metadata={"stage": "entity"},
+                    metadata={"stage": "entity", **verification_metadata},
                     idempotency_key=f"{event_key}:entity:{entity.id}",
                     tenant_id=tenant,
                 )
@@ -2038,6 +2067,8 @@ class MemoryRepository:
                 "dispatch_ids": dispatch_ids,
                 "replayed": False,
             }
+            if verification_summary is not None:
+                commit_result["claim_verification"] = verification_summary
             self._complete_mutation_in_tx(
                 conn,
                 mutation,
@@ -2334,51 +2365,42 @@ class MemoryRepository:
         return [_node_from_row(row) for row in rows]
 
     def create_or_reuse_entity(
-        self,
-        name: str,
-        *,
-        aliases: Sequence[str] = (),
-        canonical_uri: str | None = None,
-        origin_event_id: str | None = None,
-        metadata: Mapping[str, JsonValue] | None = None,
-        tenant_id: str | None = None,
-        mutation_key: str | None = None,
+        self, name: str, *, aliases: Sequence[str] = (),
+        canonical_uri: str | None = None, origin_event_id: str | None = None,
+        metadata: Mapping[str, JsonValue] | None = None, tenant_id: str | None = None,
+        mutation_key: str | None = None, entity_id: uuid.UUID | None = None,
+        identity_key: str | None = None, attributes: Mapping[str, str] | None = None,
     ) -> MemoryNode:
-        """Resolve one exact entity or create a stable canonical identity.
-
-        An ambiguous existing alias is a hard error.  This prevents entity
-        linking from silently attaching a claim to whichever row happened to
-        sort first.
-        """
-
+        """Reuse only an explicit identity; unqualified names are source-scoped."""
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("entity name must not be empty")
         tenant = self._tenant(tenant_id)
-        candidates = self.resolve_entity_candidates(clean_name, tenant_id=tenant, limit=3)
-        if len(candidates) > 1:
-            raise MemoryRepositoryError(f"ambiguous entity reference: {clean_name}")
-        if candidates:
-            entity = candidates[0]
-        else:
-            entity = self.create_memory(
-                memory_type="ENTITY",
-                canonical_uri=canonical_uri,
-                canonical_name=clean_name,
-                origin_event_id=origin_event_id,
-                metadata=metadata,
-                tenant_id=tenant,
-                mutation_key=mutation_key,
-            )
-        all_aliases = [clean_name, *[str(value) for value in aliases]]
-        for alias in dict.fromkeys(value.strip() for value in all_aliases if value.strip()):
-            self.add_alias(
-                entity_id=entity.id,
-                alias=alias,
-                source_event_id=origin_event_id,
-                tenant_id=tenant,
-            )
-        return entity
+        with self._transaction(tenant):
+            if entity_id is not None:
+                entity = self.get_memory(entity_id, tenant_id=tenant)
+                if entity is None or entity.memory_type != "ENTITY" or entity.status != "ACTIVE":
+                    raise MemoryRepositoryError("explicit identity is not an active tenant-local ENTITY")
+            else:
+                scope = identity_key or canonical_uri or origin_event_id or mutation_key or str(uuid.uuid4())
+                chosen_id = _deterministic_uuid(
+                    _MUTATION_NAMESPACE, tenant, "explicit-entity" if identity_key or canonical_uri else "source-entity",
+                    scope, "" if identity_key or canonical_uri else normalize_alias(clean_name),
+                    "" if identity_key or canonical_uri else payload_fingerprint(dict(attributes or {})),
+                )
+                entity = self.create_memory(
+                    memory_type="ENTITY", canonical_uri=canonical_uri or f"mem://memory/{chosen_id}",
+                    memory_id=chosen_id, canonical_name=clean_name, origin_event_id=origin_event_id,
+                    metadata={**dict(metadata or {}), "distinguishing_attributes": dict(attributes or {})},
+                    tenant_id=tenant, mutation_key=mutation_key,
+                )
+            known = entity.metadata.get("distinguishing_attributes") or {}
+            if any(k in known and known[k] != v for k, v in (attributes or {}).items()):
+                raise MemoryRepositoryError("explicit identity has conflicting distinguishing attributes")
+            for alias in dict.fromkeys([clean_name, *aliases]):
+                if str(alias).strip():
+                    self.add_alias(entity_id=entity.id, alias=str(alias), source_event_id=origin_event_id, tenant_id=tenant)
+            return entity
 
     def append_version(
         self,
@@ -2706,6 +2728,7 @@ class MemoryRepository:
                 row = conn.execute(
                     "SELECT * FROM memory_claims WHERE tenant_id = ? AND subject_id = ? "
                     "AND predicate = ? AND normalized_object_hash = ? "
+                    "AND status NOT IN ('RETRACTED', 'SUPERSEDED', 'HISTORICAL') "
                     "AND valid_from IS NOT DISTINCT FROM ? "
                     "AND valid_until IS NOT DISTINCT FROM ? "
                     "ORDER BY CASE status WHEN 'ACTIVE' THEN 0 ELSE 1 END, created_at LIMIT 1",
@@ -3500,7 +3523,8 @@ class MemoryRepository:
     add_child = add_hierarchy
 
     def get_children(
-        self, parent_id: uuid.UUID, *, tenant_id: str | None = None
+        self, parent_id: uuid.UUID, *, tenant_id: str | None = None,
+        active_only: bool = False, limit: int | None = None,
     ) -> list[MemoryNode]:
         tenant = self._tenant(tenant_id)
         rows = (
@@ -3509,8 +3533,10 @@ class MemoryRepository:
                 "SELECT n.* FROM memory_hierarchy h "
                 "JOIN memory_nodes n ON n.tenant_id = h.tenant_id AND n.id = h.child_id "
                 "WHERE h.tenant_id = ? AND h.parent_id = ? "
-                "ORDER BY h.position NULLS LAST, n.canonical_name NULLS LAST, n.id",
-                (tenant, parent_id),
+                + ("AND n.status = 'ACTIVE' " if active_only else "")
+                + "ORDER BY h.position NULLS LAST, n.canonical_name NULLS LAST, n.id"
+                + (" LIMIT ?" if limit is not None else ""),
+                (tenant, parent_id, max(1, limit)) if limit is not None else (tenant, parent_id),
             )
             .fetchall()
         )
@@ -3547,6 +3573,9 @@ class MemoryRepository:
         tenant = self._tenant(tenant_id)
         if input_revision <= 0:
             raise ValueError("input_revision must be positive")
+        if not str(content).strip():
+            raise ValueError("overview content must not be empty")
+        generation_policy = str((model_metadata or {}).get("generation_policy") or "legacy")
         with self._transaction(tenant) as conn:
             scope = self._require_node(conn, tenant, scope_id, lock=True)
             if expected_revision is not None and (
@@ -3561,9 +3590,9 @@ class MemoryRepository:
                     raise StaleOverviewError("overview source version changed")
             row = conn.execute(
                 "INSERT INTO memory_overviews "
-                "(id, tenant_id, scope_id, content, input_revision, model_metadata, generated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (tenant_id, scope_id, input_revision) DO NOTHING RETURNING *",
+                "(id, tenant_id, scope_id, content, input_revision, model_metadata, generated_at, generation_policy) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (tenant_id, scope_id, input_revision, generation_policy) DO NOTHING RETURNING *",
                 (
                     overview_id or uuid.uuid4(),
                     tenant,
@@ -3572,12 +3601,14 @@ class MemoryRepository:
                     input_revision,
                     _json(dict(model_metadata or {}), default={}),
                     generated_at or datetime.now(timezone.utc),
+                    generation_policy,
                 ),
             ).fetchone()
             if row is None:
                 row = conn.execute(
-                    "SELECT * FROM memory_overviews WHERE tenant_id = ? AND scope_id = ? AND input_revision = ?",
-                    (tenant, scope_id, input_revision),
+                    "SELECT * FROM memory_overviews WHERE tenant_id = ? AND scope_id = ? AND input_revision = ? "
+                    "AND generation_policy = ?",
+                    (tenant, scope_id, input_revision, generation_policy),
                 ).fetchone()
                 if row is None:
                     raise MemoryRepositoryError("overview publication returned no row")
@@ -3602,6 +3633,7 @@ class MemoryRepository:
         *,
         tenant_id: str | None = None,
         require_current: bool = False,
+        generation_policy: str | None = None,
     ) -> MemoryOverview | None:
         tenant = self._tenant(tenant_id)
         current_clause = (
@@ -3624,8 +3656,9 @@ class MemoryRepository:
                 "JOIN memory_nodes n ON n.tenant_id = o.tenant_id AND n.id = o.scope_id "
                 "WHERE o.tenant_id = ? AND o.scope_id = ?"
                 + current_clause
-                + " ORDER BY o.input_revision DESC LIMIT 1",
-                (tenant, scope_id),
+                + (" AND o.generation_policy = ?" if generation_policy is not None else "")
+                + " ORDER BY o.input_revision DESC, o.generated_at DESC, o.id LIMIT 1",
+                (tenant, scope_id, generation_policy) if generation_policy is not None else (tenant, scope_id),
             )
             .fetchone()
         )
@@ -3656,8 +3689,54 @@ class MemoryRepository:
             task_type="CONSOLIDATE_OVERVIEW",
             priority=6,
             tenant_id=tenant,
+            mark_dirty=True,
         )
         return str(result) if result is not None else None
+
+    def get_overview_claim_hints(
+        self, memory_ids: Sequence[uuid.UUID], *, scope_names: Sequence[str] = (),
+        generation_policy: str, tenant_id: str | None = None, limit: int = 30,
+    ) -> list[str]:
+        """Use current derived artifacts for discovery, never as factual evidence.
+
+        Only scopes directly containing a resolved subject, or explicitly
+        named by the query, are eligible. The caller rehydrates every selected
+        claim from PostgreSQL and verifies status, tenant and time again.
+        """
+        tenant = self._tenant(tenant_id)
+        ids = list(memory_ids)
+        names = [name.casefold() for name in scope_names if name.strip()]
+        if limit <= 0 or (not ids and not names):
+            return []
+        scopes = self._tenant_connection(tenant).execute(
+            "SELECT n.id FROM memory_nodes n WHERE n.tenant_id = ? AND n.status = 'ACTIVE' "
+            "AND n.memory_type IN ('COLLECTION', 'PROJECT', 'EPISODE') AND "
+            "(n.id = ANY(CAST(? AS uuid[])) OR lower(n.canonical_name) = ANY(CAST(? AS text[])) "
+            "OR EXISTS (SELECT 1 FROM memory_hierarchy h WHERE h.tenant_id=n.tenant_id "
+            "AND h.parent_id=n.id AND h.child_id = ANY(CAST(? AS uuid[])))) "
+            "ORDER BY n.updated_at DESC, n.id LIMIT ?",
+            (tenant, ids, names, ids, min(max(1, limit), 8)),
+        ).fetchall()
+        hints: list[str] = []
+        for row in scopes:
+            overview = self.get_overview(row["id"], tenant_id=tenant,
+                require_current=True, generation_policy=generation_policy)
+            if overview is None:
+                self.enqueue_overview_regeneration(row["id"], tenant_id=tenant)
+                continue
+            claim_ids = overview.model_metadata.get("claim_ids", [])
+            if not isinstance(claim_ids, list):
+                continue
+            for value in claim_ids:
+                try:
+                    identity = _uuid(value) if isinstance(value, str) else None
+                except ValueError:
+                    continue
+                if identity is not None and value not in hints:
+                    hints.append(value)
+                    if len(hints) >= limit:
+                        return hints
+        return hints
 
     # ------------------------------------------------------------------
     # Ingest artifacts and the shared Temporal workflow dispatch outbox
@@ -3742,6 +3821,7 @@ class MemoryRepository:
                 "(id, tenant_id, event_id, artifact_type, artifact_key, payload, content, content_hash, "
                 "media_type, expires_at, extractor, extractor_version, source_span, metadata) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (tenant_id, event_id, artifact_type, artifact_key) DO NOTHING "
                 "RETURNING *",
                 (
                     artifact_id or uuid.uuid4(),
@@ -3760,6 +3840,11 @@ class MemoryRepository:
                     _json(dict(metadata or {}), default={}),
                 ),
             ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM ingest_artifacts WHERE tenant_id = ? AND event_id = ? "
+                    "AND artifact_type = ? AND artifact_key = ?", (tenant, event_id, kind, key),
+                ).fetchone()
             if row is None:
                 raise MemoryRepositoryError("ingest artifact insert returned no row")
             return _artifact_from_row(row)
@@ -3798,6 +3883,31 @@ class MemoryRepository:
             .fetchall()
         )
         return [_artifact_from_row(row) for row in rows]
+
+    def get_claim_verification(
+        self, event_id: str, *, tenant_id: str | None = None,
+    ) -> dict[str, JsonValue] | None:
+        """Return the committed report, or latest pending report for this tenant.
+
+        A report by itself does not imply that the source has committed. The
+        event status and report's committed flag expose that distinction.
+        """
+        tenant = self._tenant(tenant_id)
+        row = self._tenant_connection(tenant).execute(
+            "SELECT a.artifact_key, a.payload, "
+            "(m.result->'claim_verification'->>'artifact_key' = a.artifact_key) AS committed "
+            "FROM ingest_artifacts a LEFT JOIN canonical_mutations m "
+            "ON m.tenant_id=a.tenant_id AND m.source_event_id=a.event_id "
+            "AND m.mutation_type='CONVERSATIONAL_INGEST' AND m.status='APPLIED' "
+            "WHERE a.tenant_id=? AND a.event_id=? AND a.artifact_type='EXTRACTION' "
+            "AND a.artifact_key LIKE ? "
+            "ORDER BY committed DESC NULLS LAST, a.created_at DESC, a.id DESC LIMIT 1",
+            (tenant, event_id, "claim-support-v1:%"),
+        ).fetchone()
+        if row is None:
+            return None
+        return {**_json_object(row["payload"]), "artifact_key": row["artifact_key"],
+                "committed": bool(row["committed"])}
 
     def commit_code_project(
         self,

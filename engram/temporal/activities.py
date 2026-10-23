@@ -24,6 +24,16 @@ from engram.consolidation.worker import (
 )
 from engram.decay import run_daily
 from engram.deps import get_state, make_ingest_context
+from engram.ingest.claim_verification import (
+    VERIFICATION_VERSION,
+    ClaimVerificationBudgetError,
+    accepted_claims,
+    review_claims,
+    verification_artifact_key,
+    verification_binding,
+    verification_policy,
+)
+from engram.ingest.policy import ProcessingPolicyChangedError, processing_plan
 from engram.ingest.provenance import source_context, validate_extraction
 from engram.ingest.worker import _call_extract, _call_gate, _turn_pair, process_event
 from engram.models.core import CoreModelError
@@ -862,7 +872,22 @@ def mark_code_ingest_failed_activity(job_id: str, error: str) -> None:
             type="CodeIngestDispatchNotFound",
             non_retryable=True,
         )
-    state.control_plane.mark_dispatch_dead(str(row["dispatch_id"]), error[:1000])
+    state.control_plane.fail_ingest_execution("CODE_INGEST", job_id, error, **_execution_identity())
+
+
+def _execution_identity() -> dict[str, str]:
+    try:
+        info = activity.info()
+    except RuntimeError:  # direct invocation by embedded callers and tests
+        return {}
+    return {"workflow_id": info.workflow_id, "run_id": info.workflow_run_id}
+
+
+def _processing_plan(repository: Any, event: Any, tenant_id: str, cfg: Any) -> dict[str, Any]:
+    try:
+        return processing_plan(repository, event, tenant_id, cfg)
+    except ProcessingPolicyChangedError as error:
+        raise ApplicationError(str(error), type="ProcessingPolicyChanged", non_retryable=True) from error
 
 
 def _canonical_event_context(
@@ -1000,7 +1025,8 @@ def canonical_gate_activity(
 
     state, event, tenant_id, repository = _canonical_event_context(event_id, tenant_id)
     try:
-        existing = _canonical_artifact_payload(repository, event_id, tenant_id, "gate-v1")
+        keys = _processing_plan(repository, event, tenant_id, state.cfg)["keys"]
+        existing = _canonical_artifact_payload(repository, event_id, tenant_id, keys["gate"])
         if existing is None:
             payload = event.get("payload")
             if not isinstance(payload, Mapping):
@@ -1042,7 +1068,7 @@ def canonical_gate_activity(
                 repository,
                 event_id=event_id,
                 tenant_id=tenant_id,
-                artifact_key="gate-v1",
+                artifact_key=keys["gate"],
                 payload=existing,
                 extractor_version="gate-v2",
             )
@@ -1064,13 +1090,14 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
 
     state, event, tenant_id, repository = _canonical_event_context(event_id, tenant_id)
     try:
-        gate = _canonical_artifact_payload(repository, event_id, tenant_id, "gate-v1")
+        keys = _processing_plan(repository, event, tenant_id, state.cfg)["keys"]
+        gate = _canonical_artifact_payload(repository, event_id, tenant_id, keys["gate"])
         if not gate or not bool(gate.get("store")):
             return "SKIPPED"
         existing_extraction = _canonical_artifact_payload(
-            repository, event_id, tenant_id, "extract-v1"
+            repository, event_id, tenant_id, keys["extract"]
         )
-        existing_typed = _canonical_artifact_payload(repository, event_id, tenant_id, "typed-v1")
+        existing_typed = _canonical_artifact_payload(repository, event_id, tenant_id, keys["typed"])
         if existing_typed is not None:
             return "READY"
         payload = event.get("payload")
@@ -1096,7 +1123,7 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
             turn_pair = _turn_pair(dict(payload))
             combined_text = "\n".join(turn_pair.values())
             profile_recovery_applicable = bool(_PROFILE_ENTRY_TERM.search(combined_text))
-            extraction = _reuse_session_profile_extraction(
+            extraction = None if "fingerprint" in _processing_plan(repository, event, tenant_id, state.cfg) else _reuse_session_profile_extraction(
                 state,
                 event,
                 tenant_id,
@@ -1155,7 +1182,7 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
                 repository,
                 event_id=event_id,
                 tenant_id=tenant_id,
-                artifact_key="extract-v1",
+                artifact_key=keys["extract"],
                 payload=extraction,
                 extractor_version=extractor_version,
             )
@@ -1186,7 +1213,7 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
             repository,
             event_id=event_id,
             tenant_id=tenant_id,
-            artifact_key="typed-v1",
+            artifact_key=keys["typed"],
             payload=typed_extraction,
             extractor_version=extractor_version,
         )
@@ -1199,14 +1226,92 @@ def canonical_extract_activity(event_id: str, tenant_id: str | None = None) -> s
 
 @activity.defn(name="engram.commit_canonical")
 def commit_canonical_activity(event_id: str, tenant_id: str | None = None) -> str:
-    """Commit durable canonical state and outbox rows in one PG transaction."""
+    """Review final claims outside SQL, then atomically commit verified state.
 
-    _state, _event, tenant_id, repository = _canonical_event_context(event_id, tenant_id)
+    Keeping verification in this existing Activity also protects workflows
+    whose extraction completed before a worker upgrade. No workflow-history
+    change or successful extraction retry can bypass the new commit guard.
+    """
+
+    state, event, tenant_id, repository = _canonical_event_context(event_id, tenant_id)
     try:
-        gate = _canonical_artifact_payload(repository, event_id, tenant_id, "gate-v1")
-        extraction = _canonical_artifact_payload(repository, event_id, tenant_id, "typed-v1")
+        if event.get("status") in {"COMPLETE", "GATED_SKIP"}:
+            # An acknowledged SQL commit may predate the policy rollout. Its
+            # immutable canonical mutation owns replay; do not require newly
+            # named artifacts or rerun a model to acknowledge that commit.
+            mutation = repository.get_mutation(
+                source_event_id=event_id, mutation_type="CONVERSATIONAL_INGEST", tenant_id=tenant_id,
+            )
+            if mutation is not None and mutation.status == "APPLIED":
+                result = repository.commit_conversational_event(
+                    event_id=event_id, tenant_id=tenant_id,
+                    gate={"store": event["status"] == "COMPLETE"},
+                )
+                return str(result["status"])
+        plan = _processing_plan(repository, event, tenant_id, state.cfg)
+        keys = plan["keys"]
+        gate = _canonical_artifact_payload(repository, event_id, tenant_id, keys["gate"])
+        extraction = _canonical_artifact_payload(repository, event_id, tenant_id, keys["typed"])
         if extraction is None:
-            extraction = _canonical_artifact_payload(repository, event_id, tenant_id, "extract-v1")
+            extraction = _canonical_artifact_payload(repository, event_id, tenant_id, keys["extract"])
+        if gate is None:
+            raise ApplicationError("gate missing for pinned processing policy; reprocess this event", type="MissingProcessingArtifact", non_retryable=True)
+        enforced = getattr(getattr(state.cfg, "canonical_memory", None), "evidence_mode", "legacy") == "enforce"
+        verification_args: dict[str, Any] = {}
+        if "fingerprint" in plan:
+            verification_args["processing_artifact_keys"] = keys
+        if enforced:
+            verification_args["verification_policy"] = verification_policy(state.cfg)
+            if bool((gate or {}).get("store")) and event.get("status") not in {"COMPLETE", "GATED_SKIP"}:
+                if extraction is None:
+                    raise ApplicationError(
+                        "canonical extraction is missing", type="InvalidCanonicalArtifact", non_retryable=True,
+                    )
+                try:
+                    # Include cached typed artifacts in the same span checks.
+                    # A raw fallback is normalized before its exact final form
+                    # is reviewed, never afterwards.
+                    candidates = extraction.get("triplets")
+                    if not isinstance(candidates, list) or not all(isinstance(item, Mapping) for item in candidates):
+                        raise ValueError("canonical extraction candidates must be a list of objects")
+                    final_triplets = []
+                    for candidate in candidates:
+                        normalized = normalize_extracted_triplets([candidate])
+                        for item in normalized:
+                            if candidate.get("raw_predicate"):
+                                item["raw_predicate"] = candidate["raw_predicate"]
+                        final_triplets.extend(normalized)
+                    extraction = {**extraction, "triplets": final_triplets, "normalization_stage": "typed-v1"}
+                    extraction = validate_extraction(extraction, source_context(event["payload"]))
+                    binding = verification_binding(
+                        tenant_id=tenant_id, event_id=event_id, payload=event["payload"],
+                        extraction=extraction, policy=verification_args["verification_policy"],
+                    )
+                    artifact_key = verification_artifact_key(binding)
+                    report = _canonical_artifact_payload(repository, event_id, tenant_id, artifact_key)
+                    if report is None:
+                        set_current_tenant(Tenant(tenant_id=tenant_id, display_name=tenant_id,
+                                                  quotas=TenantQuotas(), api_key_hashes=[]))
+                        with model_request_session(f"{tenant_id}:{event.get('session_id') or event_id}"):
+                            report = review_claims(
+                                core=state.core, cfg=state.cfg, payload=event["payload"],
+                                extraction=extraction, binding=binding,
+                            )
+                        _store_canonical_artifact(
+                            repository, event_id=event_id, tenant_id=tenant_id, artifact_key=artifact_key,
+                            payload=report, extractor_version=VERIFICATION_VERSION,
+                        )
+                        # A concurrent attempt may have won publication. Use
+                        # the immutable database result for both checks/commit.
+                        report = _canonical_artifact_payload(repository, event_id, tenant_id, artifact_key)
+                    if report is None:
+                        raise ValueError("claim verification artifact was not persisted")
+                    accepted_claims(report, binding=binding, extraction=extraction)
+                    verification_args["verification_artifact_key"] = artifact_key
+                except ClaimVerificationBudgetError as error:
+                    raise ApplicationError(str(error), type="ClaimVerificationBudgetExceeded", non_retryable=True) from error
+                except (TypeError, ValueError) as error:
+                    raise ApplicationError(str(error), type="InvalidClaimVerification", non_retryable=True) from error
         commit = getattr(repository, "commit_conversational_event", None)
         if not callable(commit):
             raise ApplicationError(
@@ -1220,6 +1325,7 @@ def commit_canonical_activity(event_id: str, tenant_id: str | None = None) -> st
                 gate=gate,
                 extraction=extraction,
                 tenant_id=tenant_id,
+                **verification_args,
             )
         except (KeyError, MemoryRepositoryError, TypeError, ValueError) as err:
             raise ApplicationError(
@@ -1248,12 +1354,10 @@ def mark_canonical_ingest_failed_activity(
 
     state, _event, tenant_id, repository = _canonical_event_context(event_id, tenant_id)
     try:
-        state.control_plane.set_event_status(
-            event_id,
-            "FAILED",
-            error_message=str(error)[:1000],
-            tenant_id=tenant_id,
-        )
+        if not state.control_plane.fail_ingest_execution(
+            "INGEST", event_id, str(error), **_execution_identity(),
+        ):
+            return
         getter = getattr(repository, "get_mutation", None)
         failer = getattr(repository, "fail_mutation", None)
         if callable(getter) and callable(failer):
@@ -1268,12 +1372,6 @@ def mark_canonical_ingest_failed_activity(
                     error=str(error)[:1000],
                     tenant_id=tenant_id,
                 )
-        state.control_plane.mark_aggregate_dispatches_dead(
-            "INGEST",
-            event_id,
-            str(error),
-            failure_class="CANONICAL_INGEST_TERMINAL",
-        )
     finally:
         set_current_tenant(None)
 
@@ -1308,9 +1406,10 @@ def mark_event_failed_activity(event_id: str, error: str) -> None:
     set_current_tenant(None)
     try:
         state = get_state()
-        state.control_plane.set_event_status(event_id, "FAILED", error_message=error)
         if isinstance(state.control_plane, PostgresStore):
-            state.control_plane.mark_aggregate_dispatches_complete("INGEST", event_id)
+            state.control_plane.fail_ingest_execution("INGEST", event_id, error, **_execution_identity())
+        else:
+            state.control_plane.set_event_status(event_id, "FAILED", error_message=error)
     finally:
         set_current_tenant(None)
 
@@ -1480,6 +1579,8 @@ def scan_stale_overviews_activity() -> int:
                     repository=repository,
                     control_plane=state.control_plane,
                     tenant_id=tenant.tenant_id,
+                    cfg=state.cfg.consolidation,
+                    model_cfg=state.cfg.core_model,
                 )
                 for tenant in state.tenant_registry.list()
                 if tenant.status == "ACTIVE"

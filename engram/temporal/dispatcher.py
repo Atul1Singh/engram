@@ -125,6 +125,34 @@ _WORKFLOWS: dict[str, Any] = {
 }
 
 
+async def reconcile_started_dispatches(client: Client, store: PostgresStore) -> int:
+    """Check exact run IDs; visibility outages never trigger duplicate workflows."""
+    semaphore = asyncio.Semaphore(8)
+
+    async def inspect(dispatch: dict[str, Any]) -> bool:
+        async with semaphore:
+            run_id = dispatch.get("workflow_run_id")
+            if not run_id:
+                store.touch_dispatch_inspected(dispatch["dispatch_id"], run_id)
+                log.warning("started dispatch has no Temporal run ID", extra={"dispatch_id": dispatch["dispatch_id"]})
+                return False
+            try:
+                description = await asyncio.wait_for(
+                    client.get_workflow_handle(dispatch["workflow_id"], run_id=run_id).describe(),
+                    timeout=5,
+                )
+                return store.reconcile_workflow_execution(
+                    dispatch["dispatch_id"], run_id=run_id,
+                    workflow_status=description.status.name,
+                )
+            except Exception:
+                log.warning("unable to verify Temporal execution", extra={"dispatch_id": dispatch["dispatch_id"]}, exc_info=True)
+                store.touch_dispatch_inspected(dispatch["dispatch_id"], run_id)
+                return False
+
+    return sum(await asyncio.gather(*(inspect(row) for row in store.started_dispatches())))
+
+
 async def run() -> None:
     cfg = get_config()
     if not cfg.temporal.enabled:
@@ -146,7 +174,16 @@ async def run() -> None:
             namespace=cfg.temporal.namespace,
         )
         await ensure_maintenance_schedules(client, cfg)
+        next_reconciliation = 0.0
         while True:
+            if asyncio.get_running_loop().time() >= next_reconciliation:
+                try:
+                    repaired = await reconcile_started_dispatches(client, store)
+                    if repaired:
+                        log.info("reconciled terminal Temporal executions", extra={"count": repaired})
+                except Exception:
+                    log.exception("Temporal status reconciliation failed")
+                next_reconciliation = asyncio.get_running_loop().time() + 30
             try:
                 dispatches = store.claim_dispatches()
             except Exception:

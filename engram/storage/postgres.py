@@ -13,6 +13,7 @@ from typing import Any
 
 from engram.storage.chat_runs import CHAT_RUNS_SQL
 from engram.storage.control_plane import ControlPlaneQueries
+from engram.storage.idempotency import IdempotencyConflictError, payload_fingerprint
 from engram.storage.session_search import SESSION_SEARCH_INDEXES, SESSION_STATE_SQL
 from engram.tenancy import DEFAULT_TENANT_ID
 
@@ -267,8 +268,15 @@ class PostgresStore(ControlPlaneQueries):
         payload: dict[str, Any],
         tenant_id: str = DEFAULT_TENANT_ID,
         initial_status: str = "RECEIVED",
+        require_matching_payload: bool = False,
     ) -> tuple[str, bool]:
-        event_id = f"evt-{uuid.uuid4().hex[:12]}"
+        """Accept an event atomically, validating explicit request retries.
+
+        Internal session replays retain their existing turn-pair identity and
+        may omit previously supplied context. Explicit requests must opt into
+        full payload validation instead of silently accepting changed input.
+        """
+        event_id = f"evt-{uuid.uuid4().hex}"
         normalized_status = str(initial_status).upper()
         if normalized_status not in {"RECEIVED", "COMPLETE"}:
             raise ValueError(f"unsupported initial event status: {initial_status!r}")
@@ -299,25 +307,82 @@ class PostgresStore(ControlPlaneQueries):
                     self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=1)
                 return event_id, True
             existing = conn.execute(
-                "SELECT event_id FROM events WHERE tenant_id = ? AND pair_id = ?",
+                "SELECT event_id, session_id, source, event_type, payload FROM events "
+                "WHERE tenant_id = ? AND pair_id = ?",
                 (tenant_id, pair_id),
             ).fetchone()
+            if require_matching_payload and (
+                existing["session_id"] != session_id
+                or existing["source"] != source
+                or existing["event_type"] != event_type
+                or payload_fingerprint(json.loads(existing["payload"])) != payload_fingerprint(payload)
+            ):
+                raise IdempotencyConflictError("idempotency_key was already used for different input")
             return str(existing["event_id"]), False
 
     def retry_event(self, event_id: str, *, tenant_id: str) -> dict[str, Any] | None:
-        """Create a new workflow generation for a failed event atomically."""
+        """Retry the original workflow and aggregate, retaining its durable envelope."""
         with self.transaction() as conn:
-            row = conn.execute(
+            event = conn.execute(
+                "SELECT * FROM events WHERE event_id = ? AND tenant_id = ? "
+                "AND status = 'FAILED' FOR UPDATE", (event_id, tenant_id),
+            ).fetchone()
+            if event is None:
+                return None
+            generation_row = None
+            if conn.execute("SELECT to_regclass('ingest_reprocessings') AS name").fetchone()["name"]:
+                conn.execute("SELECT set_config('app.tenant_id', ?, true)", (tenant_id,))
+                generation_row = conn.execute(
+                    "SELECT * FROM ingest_reprocessings WHERE tenant_id = ? AND event_id = ? FOR UPDATE", (tenant_id, event_id),
+                ).fetchone()
+                if generation_row:
+                    newer = conn.execute(
+                        "SELECT 1 FROM ingest_reprocessings WHERE tenant_id = ? AND root_event_id = ? "
+                        "AND event_id <> ? AND (state = 'PENDING' OR created_at > ?)",
+                        (tenant_id, generation_row["root_event_id"], event_id, generation_row["created_at"]),
+                    ).fetchone()
+                    if newer or generation_row["state"] not in {"FAILED", "PENDING"}:
+                        return None
+            workflow_type = str(event["event_type"])
+            if workflow_type not in {"INGEST", "CODE_INGEST"}:
+                raise ValueError("this event type cannot be retried")
+            event_payload = json.loads(event["payload"])
+            aggregate_id = (
+                str(event_payload.get("job_id") or "") if workflow_type == "CODE_INGEST" else event_id
+            )
+            if not aggregate_id:
+                raise ValueError("code ingest event has no durable job identity")
+            previous = conn.execute(
+                "SELECT * FROM workflow_dispatches WHERE tenant_id = ? "
+                "AND workflow_type = ? AND aggregate_id = ? ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+                (tenant_id, workflow_type, aggregate_id),
+            ).fetchone()
+            if previous and previous["status"] in {"DISPATCHING", "STARTED"}:
+                return None  # terminal bookkeeping/reconciliation must finish first
+            if workflow_type == "CODE_INGEST" and (
+                previous is None or previous["payload"].get("event_id") != event_id
+            ):
+                raise ValueError("code ingest dispatch does not match the failed event")
+            if previous and previous["status"] == "PENDING":
+                self.mark_dispatch_dead(str(previous["dispatch_id"]), "superseded by explicit retry")
+            conn.execute(
                 "UPDATE events SET status = 'RECEIVED', error_message = NULL, "
                 "retry_count = retry_count + 1, processed_at = NULL "
                 "WHERE event_id = ? AND tenant_id = ? AND status = 'FAILED' "
                 "RETURNING retry_count",
                 (event_id, tenant_id),
-            ).fetchone()
-            if row is None:
-                return None
-            generation = self._next_dispatch_generation_in_tx(conn, "INGEST", event_id)
-            self._enqueue_dispatch_in_tx(conn, "INGEST", event_id, tenant_id, generation=generation)
+            )
+            generation = self._next_dispatch_generation_in_tx(conn, workflow_type, aggregate_id)
+            self._enqueue_dispatch_in_tx(
+                conn, workflow_type, aggregate_id, tenant_id, generation=generation,
+                task_queue=previous["task_queue"] if previous else None,
+                payload=dict(previous["payload"]) if previous else None,
+                aggregate_revision=previous.get("aggregate_revision") if previous else None,
+            )
+            if workflow_type == "CODE_INGEST":
+                self.requeue_bulk_job(aggregate_id, tenant_id=tenant_id)
+            if generation_row:
+                conn.execute("UPDATE ingest_reprocessings SET state = 'PENDING', updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND event_id = ?", (tenant_id, event_id))
         return self.get_event(event_id, tenant_id=tenant_id)
 
     def retry_recovered_provider_events(
@@ -934,6 +999,138 @@ class PostgresStore(ControlPlaneQueries):
                 ):
                     counts["projection"] += 1
         return counts
+
+    def started_dispatches(self, *, limit: int = 64) -> list[dict[str, Any]]:
+        """Rotate through acknowledged executions, including long-lived workflows."""
+        return list(self.get_conn().execute(
+            "SELECT * FROM workflow_dispatches WHERE status = 'STARTED' "
+            "AND updated_at < CURRENT_TIMESTAMP - INTERVAL '30 seconds' "
+            "ORDER BY updated_at, dispatch_id LIMIT ?", (limit,),
+        ).fetchall())
+
+    def touch_dispatch_inspected(self, dispatch_id: str, run_id: str | None) -> None:
+        """Rotate unavailable/expired visibility records without inventing a status."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE workflow_dispatches SET updated_at = CURRENT_TIMESTAMP "
+                "WHERE dispatch_id = ? AND status = 'STARTED' AND workflow_run_id IS NOT DISTINCT FROM ?",
+                (dispatch_id, run_id),
+            )
+
+    def fail_ingest_execution(
+        self, workflow_type: str, aggregate_id: str, error: str, *,
+        workflow_id: str | None = None, run_id: str | None = None,
+    ) -> bool:
+        """Record event and dispatch failure together without undoing committed work."""
+        snapshot = self.get_dispatch_for_aggregate(workflow_type, aggregate_id)
+        if snapshot is None:
+            return False
+        event_id = aggregate_id if workflow_type == "INGEST" else snapshot["payload"].get("event_id")
+        tenant = snapshot["tenant_id"]
+        with self.transaction() as conn:
+            event = conn.execute(
+                "SELECT * FROM events WHERE event_id = ? AND tenant_id = ? FOR UPDATE", (event_id, tenant),
+            ).fetchone()
+            row = conn.execute(
+                "SELECT * FROM workflow_dispatches WHERE workflow_type = ? AND aggregate_id = ? "
+                "ORDER BY generation DESC LIMIT 1 FOR UPDATE", (workflow_type, aggregate_id),
+            ).fetchone()
+            if row is None or (workflow_id and row["workflow_id"] != workflow_id) or (
+                run_id and row["workflow_run_id"] and row["workflow_run_id"] != run_id
+            ):
+                return False
+            if event and event["status"] in {"COMPLETE", "GATED_SKIP"}:
+                self.mark_aggregate_dispatches_complete(workflow_type, aggregate_id)
+                return False
+            if row["status"] not in {"PENDING", "DISPATCHING", "STARTED", "DEAD"}:
+                return False
+            if event:
+                conn.execute(
+                    "UPDATE events SET status = 'FAILED', error_message = ?, processed_at = CURRENT_TIMESTAMP "
+                    "WHERE event_id = ? AND tenant_id = ?", (error[:1000], event_id, tenant),
+                )
+                self._fail_reprocessing_in_tx(conn, tenant, event_id)
+            self.mark_dispatch_dead(row["dispatch_id"], error)
+            return True
+
+    @staticmethod
+    def _fail_reprocessing_in_tx(conn: Any, tenant: str, event_id: str) -> None:
+        if conn.execute("SELECT to_regclass('ingest_reprocessings') AS name").fetchone()["name"]:
+            conn.execute("SELECT set_config('app.tenant_id', ?, true)", (tenant,))
+            conn.execute(
+                "UPDATE ingest_reprocessings SET state = 'FAILED', updated_at = CURRENT_TIMESTAMP "
+                "WHERE tenant_id = ? AND event_id = ? AND state = 'PENDING'", (tenant, event_id),
+            )
+
+    def reconcile_workflow_execution(
+        self, dispatch_id: str, *, run_id: str | None, workflow_status: str,
+    ) -> bool:
+        """Apply a verified execution status, fenced to this dispatch/run/generation.
+
+        Network lookups happen before this short transaction. Unknown visibility
+        (including retention expiry) is never evidence of workflow failure.
+        """
+        snapshot = self.get_dispatch(dispatch_id)
+        if snapshot is None:
+            return False
+        tenant = snapshot["tenant_id"]
+        kind = snapshot["workflow_type"]
+        aggregate = snapshot["aggregate_id"]
+        payload = snapshot["payload"]
+        event_id = aggregate if kind == "INGEST" else payload.get("event_id") if kind == "CODE_INGEST" else None
+        terminal_failures = {"FAILED", "CANCELED", "TERMINATED", "TIMED_OUT"}
+        if workflow_status not in terminal_failures | {"RUNNING", "COMPLETED"}:
+            return False
+        with self.transaction() as conn:
+            # Use the same aggregate-before-dispatch lock order as explicit retry.
+            event = conn.execute(
+                "SELECT * FROM events WHERE tenant_id = ? AND event_id = ? FOR UPDATE",
+                (tenant, event_id),
+            ).fetchone() if event_id else None
+            task = conn.execute(
+                "SELECT * FROM consolidation_tasks WHERE tenant_id = ? AND task_id = ? FOR UPDATE",
+                (tenant, aggregate),
+            ).fetchone() if kind == "CONSOLIDATION" else None
+            row = conn.execute(
+                "SELECT * FROM workflow_dispatches WHERE dispatch_id = ? "
+                "AND status = 'STARTED' AND workflow_run_id IS NOT DISTINCT FROM ? FOR UPDATE",
+                (dispatch_id, run_id),
+            ).fetchone()
+            if row is None:
+                return False
+            if workflow_status == "RUNNING":
+                conn.execute("UPDATE workflow_dispatches SET updated_at = CURRENT_TIMESTAMP WHERE dispatch_id = ?", (dispatch_id,))
+                return False
+            newer = conn.execute(
+                "SELECT 1 FROM workflow_dispatches WHERE workflow_type = ? AND aggregate_id = ? AND generation > ?",
+                (kind, aggregate, row["generation"]),
+            ).fetchone()
+            durable_success = bool(
+                (event and event["status"] in {"COMPLETE", "GATED_SKIP"})
+                or (task and task["status"] == "COMPLETE")
+                or (kind == "PROJECTION" and workflow_status == "COMPLETED")
+            )
+            if durable_success:
+                self.complete_dispatch(dispatch_id)
+                return True
+            error = f"Temporal execution {workflow_status}; terminal state reconciled from workflow visibility"
+            if workflow_status == "COMPLETED":
+                error = "Temporal execution completed without durable aggregate completion"
+            self.mark_dispatch_dead(dispatch_id, error, failure_class="WORKFLOW_" + workflow_status)
+            if not newer:
+                if event:
+                    conn.execute(
+                        "UPDATE events SET status = 'FAILED', error_message = ?, processed_at = CURRENT_TIMESTAMP "
+                        "WHERE tenant_id = ? AND event_id = ? AND status NOT IN ('COMPLETE', 'GATED_SKIP')",
+                        (error, tenant, event_id),
+                    )
+                    self._fail_reprocessing_in_tx(conn, tenant, event_id)
+                if task:
+                    conn.execute(
+                        "UPDATE consolidation_tasks SET status = 'FAILED', error_message = ?, completed_at = CURRENT_TIMESTAMP "
+                        "WHERE tenant_id = ? AND task_id = ? AND status <> 'COMPLETE'", (error, tenant, aggregate),
+                    )
+            return True
 
     def rebuild_dispatches(self) -> dict[str, int]:
         """Recreate dispatch rows after a stopped legacy-worker cutover."""

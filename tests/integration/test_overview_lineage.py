@@ -218,3 +218,127 @@ def test_direct_metadata_mutation_and_deletion_fence_publication(tree):
             expected_revision=overview.input_revision,
             tenant_id=TENANT,
         )
+
+
+def test_policy_change_regenerates_without_overwriting_prior_artifact(tree):
+    from engram.consolidation.canonical import overview_generation_policy
+
+    repo, store, _, folder, person = tree
+    claim = repo.add_claim(subject_id=person.id, predicate="HAS_ROLE", object_value="Engineer",
+        object_type="ROLE", tenant_id=TENANT)
+
+    class Model:
+        def complete(self, **kwargs):
+            return SimpleNamespace(output={"overview": "Unsupported CEO prose",
+                                           "claim_ids": [str(claim.id)]}, raw_text="")
+
+    legacy = ConsolidationConfig()
+    strict = ConsolidationConfig(quality_mode="enforce")
+    consolidate_overview(node_id=str(folder.id), repository=repo, core=Model(), cfg=legacy, tenant_id=TENANT)
+    old = repo.get_overview(folder.id, tenant_id=TENANT, require_current=True,
+                           generation_policy=overview_generation_policy(legacy))
+    consolidate_overview(node_id=str(folder.id), repository=repo, core=Model(), cfg=strict, tenant_id=TENANT)
+    new = repo.get_overview(folder.id, tenant_id=TENANT, require_current=True,
+                           generation_policy=overview_generation_policy(strict))
+    assert new.id != old.id and new.input_revision == old.input_revision
+    assert "Engineer" in new.content and "CEO" not in new.content
+    assert repo.get_overview(folder.id, tenant_id=TENANT,
+                            generation_policy=overview_generation_policy(legacy)).content == old.content
+    assert store.get_conn().execute(
+        "SELECT count(*) AS c FROM memory_overviews WHERE tenant_id=? AND scope_id=?",
+        (TENANT, folder.id)).fetchone()["c"] == 2
+
+
+def test_deleted_child_does_not_prevent_current_overview(tree):
+    repo, _store, _, folder, person = tree
+    with repo.transaction(tenant_id=TENANT) as conn:
+        conn.execute("UPDATE memory_nodes SET status='DELETED' WHERE tenant_id=? AND id=?", (TENANT, person.id))
+
+    class Model:
+        def complete(self, **kwargs):
+            assert str(person.id) not in kwargs["system_prompt"]
+            return SimpleNamespace(output={"overview": "", "claim_ids": []}, raw_text="")
+
+    consolidate_overview(node_id=str(folder.id), repository=repo, core=Model(),
+                        cfg=ConsolidationConfig(quality_mode="enforce"), tenant_id=TENANT)
+    assert repo.get_overview(folder.id, tenant_id=TENANT, require_current=True) is not None
+
+
+def test_oversized_scope_fails_before_model_and_publication(tree):
+    from unittest.mock import Mock
+
+    from engram.consolidation.canonical import OverviewInputBudgetError
+
+    repo, _, _, folder, _ = tree
+    other = repo.create_memory(memory_type="ENTITY", canonical_name="Bob", tenant_id=TENANT)
+    repo.add_hierarchy(parent_id=folder.id, child_id=other.id, tenant_id=TENANT)
+    model = Mock()
+    with pytest.raises(OverviewInputBudgetError, match="partition"):
+        consolidate_overview(node_id=str(folder.id), repository=repo, core=model,
+            cfg=ConsolidationConfig(quality_mode="enforce", overview_max_children=1), tenant_id=TENANT)
+    model.complete.assert_not_called()
+    assert repo.get_overview(folder.id, tenant_id=TENANT) is None
+
+
+def test_episode_writes_request_tenant_scoped_consolidation(tree):
+    repo, store, _, _, _ = tree
+    episode = repo.create_memory(memory_type="EPISODE", canonical_name="Conversation", tenant_id=TENANT)
+    repo.append_version(episode.id, body="A durable episode", tenant_id=TENANT)
+    task = store.get_conn().execute(
+        "SELECT * FROM consolidation_tasks WHERE tenant_id=? AND node_id=?",
+        (TENANT, str(episode.id))).fetchone()
+    assert task["task_type"] == "CONSOLIDATE_OVERVIEW"
+    assert store.get_dispatch_for_aggregate("CONSOLIDATION", task["task_id"], tenant_id=TENANT)
+
+
+def test_overview_hints_require_current_policy_and_sources(tree):
+    from engram.consolidation.canonical import overview_generation_policy
+
+    repo, _store, _, folder, person = tree
+    claim = repo.add_claim(subject_id=person.id, predicate="HAS_ROLE", object_value="Engineer",
+        object_type="ROLE", tenant_id=TENANT)
+    cfg = ConsolidationConfig(quality_mode="enforce")
+
+    class Model:
+        def complete(self, **kwargs):
+            return SimpleNamespace(output={"overview": "", "claim_ids": [str(claim.id)]}, raw_text="")
+
+    consolidate_overview(node_id=str(folder.id), repository=repo, core=Model(), cfg=cfg, tenant_id=TENANT)
+    key = overview_generation_policy(cfg)
+    assert repo.get_overview_claim_hints([person.id], generation_policy=key, tenant_id=TENANT) == [str(claim.id)]
+    assert repo.get_overview_claim_hints([person.id], generation_policy=key, tenant_id="other") == []
+    assert repo.get_overview_claim_hints([person.id], generation_policy="new-policy", tenant_id=TENANT) == []
+    repo.append_version(person.id, body="A later source version", tenant_id=TENANT)
+    assert repo.get_overview_claim_hints([person.id], generation_policy=key, tenant_id=TENANT) == []
+
+
+def test_overview_query_uses_verified_claims_instead_of_summary_prose(tree):
+    from engram.config import EngramConfig
+    from engram.consolidation.canonical import overview_generation_policy
+    from engram.retrieval.domain import RetrievalIntent, RetrievalPlan
+    from engram.retrieval.orchestrator import OrchestratorContext
+    from engram.retrieval.tools import MemoryTools
+
+    repo, _, _, folder, person = tree
+    repo.add_alias(entity_id=person.id, alias="Alice", tenant_id=TENANT)
+    claim = repo.add_claim(subject_id=person.id, predicate="HAS_ROLE", object_value="Engineer",
+                          object_type="ROLE", confidence=.99, tenant_id=TENANT)
+    cfg = EngramConfig.model_validate({"api": {"api_key": "test"},
+        "event_ledger": {"dsn": "postgresql://test:test/test"},
+        "consolidation": {"quality_mode": "enforce"}})
+    node = repo.get_memory(folder.id, tenant_id=TENANT)
+    repo.save_overview(scope_id=folder.id, content="UNSUPPORTED_OVERVIEW_PROSE",
+        input_revision=node.revision, expected_revision=node.revision,
+        model_metadata={"schema": "canonical-overview-v3", "claim_ids": [str(claim.id)],
+            "generation_policy": overview_generation_policy(cfg.consolidation, cfg.core_model)},
+        tenant_id=TENANT)
+    tools = MemoryTools(OrchestratorContext(cfg=cfg, memory_repository=repo),
+                        tenant_id=TENANT, session_id=None)
+    plan = RetrievalPlan(query="Summarize Alice", intent=RetrievalIntent.OVERVIEW,
+                         entity_hints=["Alice"])
+    rows, _ = tools.facts_search(plan)
+    assert tools.diagnostics["overview_claim_hints"] == 1
+    assert tools.diagnostics["overview_claims_verified"] == 1
+    assert [row.claim_id for row in rows] == [str(claim.id)]
+    assert rows[0].object_value == "Engineer"
+    assert all("UNSUPPORTED_OVERVIEW_PROSE" not in (row.text or "") for row in rows)

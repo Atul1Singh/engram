@@ -212,7 +212,7 @@ def process_code_ingest_job(state: Any, job_id: str) -> str:
 
 
 def _code_sources(raw: bytes) -> list[CodeSourceFile]:
-    from engram.api.routes.bulk_ingest import _parse_zip
+    from engram.api.routes.bulk_ingest import CODE_SUFFIXES, _parse_zip
 
     _, rejected, sources = _parse_zip(
         raw,
@@ -221,7 +221,9 @@ def _code_sources(raw: bytes) -> list[CodeSourceFile]:
         source="bulk_zip",
     )
     code_rejections = [
-        row for row in rejected if row.preview and not row.reason.startswith("unsupported")
+        row for row in rejected
+        if row.preview and row.preview.lower().endswith(tuple(CODE_SUFFIXES))
+        and not row.reason.startswith("unsupported")
     ]
     if code_rejections:
         raise ValueError(code_rejections[0].reason)

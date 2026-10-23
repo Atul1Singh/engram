@@ -32,9 +32,9 @@ from engram.admin.auth import (
     verify_api_key,
 )
 from engram.api import schemas
+from engram.api.ingestion import accept_ingest
 from engram.deps import get_state
 from engram.tenancy import DEFAULT_TENANT_ID, Tenant, TenantQuotas, set_current_tenant
-from engram.uri import pair_id as pair_id_fn
 
 log = logging.getLogger(__name__)
 
@@ -474,19 +474,7 @@ async def admin_ingest(request: Request, req: schemas.IngestRequest):
             ),
             headers={"Retry-After": "30"},
         )
-    pair = req.effective_pair()
-    user_idx = pair.user.turn_idx or 0
-    asst_idx = pair.assistant.turn_idx or (user_idx + 1)
-    pid = pair_id_fn(req.session_id or "stateless", user_idx, asst_idx)
-    event_id, _ = state.control_plane.record_event(
-        pair_id=pid,
-        session_id=req.session_id,
-        source=req.source,
-        event_type="INGEST",
-        payload=req.model_dump(),
-        tenant_id=tenant.tenant_id,
-    )
-    response = schemas.IngestResponse(event_id=event_id, pair_id=pid, status="RECEIVED")
+    response = accept_ingest(state, req, tenant_id=tenant.tenant_id)
     return JSONResponse(content=response.model_dump(), status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -498,6 +486,9 @@ async def admin_create_bulk_job(
     session_id: Annotated[str | None, Form()] = None,
     project_name: Annotated[str | None, Form()] = None,
     file_format: Annotated[Literal["jsonl", "csv", "zip"] | None, Form()] = None,
+    idempotency_key: Annotated[
+        str | None, Form(min_length=1, max_length=schemas.MAX_ID_LENGTH, pattern=r"^\S+$")
+    ] = None,
 ):
     verify_ui_auth(request)
     _bind_default_tenant()
@@ -509,6 +500,7 @@ async def admin_create_bulk_job(
         session_id=session_id,
         project_name=project_name,
         file_format=file_format,
+        idempotency_key=idempotency_key,
     )
 
 

@@ -161,6 +161,11 @@ class CanonicalMemoryConfig(BaseModel):
     artifact_retention_hours: int = Field(default=24, ge=1, le=720)
     automatic_user_memory_enabled: bool = False
     evidence_mode: Literal["legacy", "enforce"] = "legacy"
+    extraction_policy_version: str = Field(default="ingestion-v2", min_length=1, max_length=128)
+    claim_verification_max_claims: int = Field(default=200, ge=1, le=1000)
+    claim_verification_batch_size: int = Field(default=8, ge=1, le=32)
+    claim_verification_input_tokens: int = Field(default=24_000, ge=1000, le=200_000)
+    claim_verification_output_tokens: int = Field(default=2048, ge=256, le=16_384)
     recover_transient_failures: bool = False
 
 

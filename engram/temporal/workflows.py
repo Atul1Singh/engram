@@ -44,6 +44,12 @@ _FAILURE_BOOKKEEPING_RETRY = RetryPolicy(
 )
 
 
+def _terminal_retry() -> RetryPolicy:
+    # Preserve replay of workflows that already scheduled the old activity.
+    return (_FAILURE_BOOKKEEPING_RETRY if workflow.patched("durable-terminal-bookkeeping-v1")
+            else RetryPolicy(maximum_attempts=3))
+
+
 def ingestion_failure_summary(error: BaseException | None) -> str:
     """Retain a typed transient provider cause through SDK/Temporal wrappers.
 
@@ -93,7 +99,7 @@ class IngestWorkflow:
                     else str(err.cause)[:500],
                 ],
                 start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=3),
+                retry_policy=_terminal_retry(),
             )
             raise ApplicationError("ingest exhausted retries", type="IngestFailed") from err
 
@@ -143,7 +149,7 @@ class CanonicalIngestWorkflow:
                     else str(err.cause)[:500],
                 ],
                 start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=3),
+                retry_policy=_terminal_retry(),
             )
             raise ApplicationError(
                 "canonical ingest exhausted retries", type="CanonicalIngestFailed"
@@ -168,7 +174,7 @@ class CodeIngestWorkflow:
                 "engram.mark_code_ingest_failed",
                 args=[job_id, str(err.cause)[:500]],
                 start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=3),
+                retry_policy=_terminal_retry(),
             )
             raise ApplicationError(
                 "code ingest exhausted retries", type="CodeIngestFailed"
@@ -191,7 +197,7 @@ class ConsolidationWorkflow:
                 "engram.mark_task_failed",
                 args=[task_id, str(err.cause)[:500]],
                 start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=3),
+                retry_policy=_terminal_retry(),
             )
             raise ApplicationError(
                 "consolidation exhausted retries", type="ConsolidationFailed"

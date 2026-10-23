@@ -282,6 +282,10 @@ def _call_extract(
                    "Use the source timestamp to interpret relative dates, not the current date. "
                    "Preserve occurrence time separately from assertion/validity time. "
                    "Do not infer new facts from an assistant response or from preceding context alone. "
+                   "For different entities with the same name, use structured subject/object "
+                   "values {name: string, attributes: {key: string}} with distinguishing "
+                   "attributes explicitly present in the source. Never guess identities or IDs. "
+                   "If attribution between same-name entities is ambiguous, omit that claim. "
                    "Original source metadata:\n" + json.dumps(source_context, ensure_ascii=False, default=str))
     result = ctx.core.complete(
         system_prompt=prompt,

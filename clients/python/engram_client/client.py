@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -84,18 +85,23 @@ class EngramClient:
         user_turn_idx: int = 0,
         assistant_turn_idx: int | None = None,
         source: str = "client",
+        idempotency_key: str | None = None,
+        entity_bindings: list[dict[str, Any]] | None = None,
     ) -> IngestResponse:
         body = {
+            "idempotency_key": idempotency_key if idempotency_key is not None else uuid.uuid4().hex,
             "session_id": session_id,
             "source": source,
             "turn_pair": {
                 "user": {"content": user, "turn_idx": user_turn_idx},
                 "assistant": {
                     "content": assistant,
-                    "turn_idx": assistant_turn_idx or user_turn_idx + 1,
+                    "turn_idx": assistant_turn_idx if assistant_turn_idx is not None else user_turn_idx + 1,
                 },
             },
         }
+        if entity_bindings:
+            body["entity_bindings"] = entity_bindings
         raw = self._post("/api/v1/ingest", body)
         return IngestResponse.model_validate(raw)
 

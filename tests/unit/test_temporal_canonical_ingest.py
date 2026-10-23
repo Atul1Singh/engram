@@ -28,13 +28,14 @@ def _repository() -> tuple[MemoryRepository, PostgresTestStore]:
     return repository, store
 
 
-def _event(store: PostgresTestStore, label: str) -> str:
+def _event(store: PostgresTestStore, label: str, *, bindings=None) -> str:
     event_id, created = store.record_event(
         pair_id=f"canonical-conversation-{label}-{uuid.uuid4()}",
         session_id=f"session-{label}",
         source="test",
         event_type="INGEST",
         payload={
+            "entity_bindings": bindings or [],
             "turn_pair": {
                 "user": {"content": f"Tell me about {label}."},
                 "assistant": {"content": f"{label} is a useful canonical test case."},
@@ -104,8 +105,9 @@ def test_angie_reuses_exact_entity_and_appends_scalar_role_history():
 
 def test_late_old_ingestion_cannot_replace_newer_claim_or_entity_text():
     repository, store = _repository()
-    old_event = _event(store, "old-arrives-late")
-    new_event = _event(store, "new-arrives-first")
+    bindings = [{"name": "Alice", "identity_key": "known-alice"}]
+    old_event = _event(store, "old-arrives-late", bindings=bindings)
+    new_event = _event(store, "new-arrives-first", bindings=bindings)
     with store.transaction() as conn:
         conn.execute(
             "UPDATE events SET created_at = '2026-01-01T00:00:00Z' WHERE event_id = ?", (old_event,)
@@ -193,13 +195,16 @@ def test_caleb_replay_does_not_duplicate_rows_or_projection_dispatches():
     assert event is not None and event["status"] == "COMPLETE"
 
 
-def test_session_local_name_variants_reuse_identity_and_logical_claim():
+def test_explicit_alias_bindings_reuse_identity_and_logical_claim():
     repository, store = _repository()
     atul_ids: set[str] = set()
     claim_ids: set[str] = set()
     variants = ("Atul", "atul_singh", "Atul Singh")
     for index, name in enumerate(variants):
-        event_id = _event(store, f"atul-variant-{index}")
+        event_id = _event(store, f"atul-variant-{index}", bindings=[
+            {"name": "Atul Singh", "aliases": ["Atul", "atul_singh"], "identity_key": "known-atul"},
+            {"name": "63moons", "identity_key": "known-company"},
+        ])
         # Keep all records in one conversation session, as bulk JSONL does.
         store.get_conn().execute(
             "UPDATE events SET session_id = ? WHERE tenant_id = ? AND event_id = ?",
@@ -263,7 +268,7 @@ def test_session_local_name_variants_reuse_identity_and_logical_claim():
     assert evidence_count["count"] == 3
 
 
-def test_session_action_phrase_does_not_replace_person_display_name():
+def test_session_action_phrase_does_not_merge_with_person():
     repository, store = _repository()
     session_id = "atul-story"
     for index, (subject, predicate, object_value) in enumerate(
@@ -306,7 +311,8 @@ def test_session_action_phrase_does_not_replace_person_display_name():
     )
     names = [row["canonical_name"] for row in rows]
     assert "Atul Singh" in names
-    assert "atul UAT rerun" not in names
+    assert "atul UAT rerun" in names
+    assert "Atul" in names
 
 
 def test_neighbor_states_follow_exact_anchor_evidence_in_session_order():

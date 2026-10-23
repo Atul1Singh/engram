@@ -118,9 +118,12 @@ def cmd_migrate(_args: argparse.Namespace) -> int:
     from alembic import command
     from alembic.config import Config
 
+    from engram.config import get_config
+
     # Resolve from the installed package so this command works in the slim
     # runtime image as well as from a source checkout.
     alembic_config = Config()
+    alembic_config.attributes["connection_dsn"] = get_config().event_ledger.dsn
     alembic_config.set_main_option(
         "script_location", str(Path(__file__).resolve().parent / "migrations" / "alembic")
     )
@@ -236,7 +239,7 @@ def cmd_admin(args: argparse.Namespace) -> int:
 
 def cmd_smoke(_args: argparse.Namespace) -> int:
     state = build_state()
-    ingest_ctx = make_ingest_context(state)
+    ingest_ctx = None if state.cfg.canonical_memory.enabled else make_ingest_context(state)
     session_id = f"smoke-{int(time.time())}"
     print(f"[smoke] session: {session_id}")
     for idx, turn in enumerate(_SMOKE_CORPUS):
@@ -257,7 +260,26 @@ def cmd_smoke(_args: argparse.Namespace) -> int:
             },
         )
         print(f"  pair {idx}: event={event_id} new={is_new}")
-        final = process_event(ingest_ctx, event_id)
+        if ingest_ctx is not None:
+            final = process_event(ingest_ctx, event_id)
+        else:
+            from engram.projection_status import projection_status_for_event
+            from engram.tenancy import DEFAULT_TENANT_ID
+
+            deadline = time.monotonic() + _args.timeout_seconds
+            while True:
+                event = state.control_plane.get_event(event_id)
+                final = event["status"]
+                projection = projection_status_for_event(state, event_id, tenant_id=DEFAULT_TENANT_ID)
+                if final == "GATED_SKIP" or (final == "COMPLETE" and projection == "INDEXED"):
+                    break
+                if final == "FAILED" or projection == "FAILED":
+                    print(f"     → failed ingest/projection for {event_id}", file=sys.stderr)
+                    return 1
+                if time.monotonic() >= deadline:
+                    print("Timed out: start the Temporal worker and dispatcher before smoke.", file=sys.stderr)
+                    return 1
+                time.sleep(0.5)
         print(f"     → {final}")
 
     print("\n[smoke] queries:")
@@ -282,7 +304,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="Verify PostgreSQL and create Neo4j indexes")
     sub.add_parser("health", help="Print component readiness")
-    sub.add_parser("smoke", help="Run an end-to-end ingest + query test")
+    smoke = sub.add_parser("smoke", help="Run an end-to-end ingest + query test")
+    smoke.add_argument("--timeout-seconds", type=float, default=300,
+                       help="maximum wait per ingest/projection (default: 300)")
     sub.add_parser("rebuild-kg", help="Rebuild Neo4j from canonical PostgreSQL")
     search_backfill = sub.add_parser(
         "backfill-search", help="Queue one tenant-scoped page of lexical projections"

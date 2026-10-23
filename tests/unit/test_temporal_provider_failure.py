@@ -91,7 +91,7 @@ def test_failed_ingestion_bookkeeping_keeps_replay_compatibility(monkeypatch, pa
         calls.append((name, kwargs["args"]))
 
     def patch(identity):
-        assert identity == "provider-ingestion-failure-cause-v1"
+        assert identity in {"provider-ingestion-failure-cause-v1", "durable-terminal-bookkeeping-v1"}
         return patched
 
     monkeypatch.setattr(workflows.workflow, "execute_activity", execute_activity)

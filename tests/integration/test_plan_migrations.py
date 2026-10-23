@@ -11,8 +11,8 @@ from alembic.config import Config
 from psycopg import sql
 
 
-@pytest.mark.parametrize("upgrade_existing", [False, True])
-def test_plan_migrations(upgrade_existing, monkeypatch):
+@pytest.mark.parametrize("starting_revision", [None, "0005_ordered_retrieval", "0008_overview_policy"])
+def test_plan_migrations(starting_revision, monkeypatch):
     base = os.environ.get("ENGRAM_TEST_DATABASE_URL")
     if not base:
         pytest.skip("requires isolated PostgreSQL")
@@ -23,8 +23,9 @@ def test_plan_migrations(upgrade_existing, monkeypatch):
     monkeypatch.setenv("ENGRAM_DATABASE_URL", dsn)
     try:
         cfg = Config("alembic.ini")
-        if upgrade_existing:
-            command.upgrade(cfg, "0005_ordered_retrieval")
+        if starting_revision:
+            command.upgrade(cfg, starting_revision)
+        if starting_revision == "0005_ordered_retrieval":
             # Historical 0001 imports current bootstrap DDL. Remove newer
             # additions to reproduce a database genuinely lacking them.
             with psycopg.connect(dsn, autocommit=True) as conn:
@@ -37,9 +38,10 @@ def test_plan_migrations(upgrade_existing, monkeypatch):
         with psycopg.connect(dsn) as conn:
             assert (
                 conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-                == "0007_durable_chat"
+                == "0009_ingestion_policy"
             )
             assert conn.execute("SELECT count(*) FROM chat_runs").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM ingest_reprocessings").fetchone()[0] == 0
             assert (
                 conn.execute("SELECT count(*) FROM memory_overview_dependencies").fetchone()[0] == 0
             )

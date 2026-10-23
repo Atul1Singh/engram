@@ -8,8 +8,9 @@ depth against oversized payloads.
 from __future__ import annotations
 
 from typing import Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # --- Per-field caps (characters, not tokens) -----------------------------
 MAX_CONTENT_LENGTH = 32_000  # per turn
@@ -50,7 +51,29 @@ class TurnGroup(BaseModel):
     intermediate: list[TurnContent] | None = None  # tool-call, tool-result, etc.
 
 
+class EntityBinding(BaseModel):
+    """Caller-authorized identity; extraction cannot choose cross-source IDs."""
+    name: str = Field(min_length=1, max_length=256)
+    aliases: list[str] = Field(default_factory=list, max_length=20)
+    entity_id: UUID | None = None
+    identity_key: str | None = Field(default=None, min_length=1, max_length=128)
+    attributes: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+    @model_validator(mode="after")
+    def identity_required(self) -> EntityBinding:
+        if (self.entity_id is None) == (self.identity_key is None):
+            raise ValueError("provide exactly one of entity_id or identity_key")
+        if not self.name.strip() or (self.identity_key is not None and not self.identity_key.strip()):
+            raise ValueError("entity identity must not be blank")
+        if any(not a.strip() or len(a) > 256 for a in self.aliases):
+            raise ValueError("entity aliases must contain 1-256 characters")
+        if any(not k.strip() or len(k) > 128 or not v.strip() or len(v) > 512 for k, v in self.attributes.items()):
+            raise ValueError("invalid distinguishing attribute")
+        return self
+
+
 class IngestRequest(BaseModel):
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=MAX_ID_LENGTH)
     session_id: str | None = Field(default=None, max_length=MAX_ID_LENGTH)
     turn_pair: TurnPair | None = None
     turn_group: TurnGroup | None = None
@@ -58,6 +81,21 @@ class IngestRequest(BaseModel):
     session_summary: str | None = Field(default=None, max_length=MAX_SESSION_SUMMARY_LENGTH)
     session_context: str | None = Field(default=None, max_length=MAX_SESSION_CONTEXT_LENGTH)
     force_store: bool = False
+    entity_bindings: list[EntityBinding] = Field(default_factory=list, max_length=100)
+
+    @field_validator("entity_bindings")
+    @classmethod
+    def unambiguous_bindings(cls, bindings: list[EntityBinding]) -> list[EntityBinding]:
+        seen: set[str] = set()
+        for binding in bindings:
+            local: set[str] = set()
+            for name in {binding.name, *binding.aliases}:
+                normalized = " ".join(name.replace("_", " ").casefold().split())
+                if normalized in seen:
+                    raise ValueError("entity binding names and aliases must be unambiguous")
+                local.add(normalized)
+            seen.update(local)
+        return bindings
 
     def effective_pair(self) -> TurnPair:
         if self.turn_pair is not None:
@@ -66,7 +104,7 @@ class IngestRequest(BaseModel):
             return TurnPair(user=self.turn_group.user, assistant=self.turn_group.assistant)
         raise ValueError("IngestRequest requires either turn_pair or turn_group")
 
-    @field_validator("session_id", "source")
+    @field_validator("session_id", "source", "idempotency_key")
     @classmethod
     def _safe_ascii(cls, v: str | None) -> str | None:
         if v is None:

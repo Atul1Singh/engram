@@ -8,7 +8,7 @@ from dataclasses import asdict
 from typing import Any
 
 from engram import prompts
-from engram.config import ConsolidationConfig
+from engram.config import ConsolidationConfig, CoreModelConfig
 from engram.models.core import CoreModelProvider
 from engram.models.request_context import model_request_session
 from engram.storage.memory_repository import MemoryRepository
@@ -28,6 +28,22 @@ class OverviewInputBudgetError(ValueError):
     """Scope must be partitioned before a complete summary can be generated."""
 
 
+def overview_generation_policy(cfg: ConsolidationConfig, model_cfg: CoreModelConfig | None = None) -> str:
+    """Change artifact identity when generation semantics or budgets change."""
+    model_cfg = model_cfg or CoreModelConfig()
+    contract = {
+        "generator": "canonical-overview-v3-policy-1",
+        "prompt_digest": prompts.source_digest("canonical_overview"),
+        "model": {name: getattr(model_cfg, name) for name in
+                  ("provider", "model_path", "api_base", "temperature", "reasoning_effort")},
+        "quality_mode": cfg.quality_mode,
+        "output_tokens": cfg.overview_max_tokens,
+        "input_tokens": cfg.overview_input_tokens,
+        "max_descendants": cfg.overview_max_children,
+    }
+    return hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
+
+
 def consolidate_overview(
     *,
     node_id: str,
@@ -36,32 +52,39 @@ def consolidate_overview(
     cfg: ConsolidationConfig,
     tenant_id: str,
     overview_cache: Any | None = None,
+    model_cfg: CoreModelConfig | None = None,
 ) -> None:
     """Generate a revision-bound overview solely from canonical snapshots."""
 
     node = repository.resolve_memory_ref(node_id, tenant_id=tenant_id, include_historical=False)
     if node is None:
         raise ValueError(f"canonical overview scope not found: {node_id}")
-    existing = repository.get_overview(node.id, tenant_id=tenant_id, require_current=True)
+    generation_policy = overview_generation_policy(cfg, model_cfg)
+    existing = repository.get_overview(node.id, tenant_id=tenant_id, require_current=True,
+                                       generation_policy=generation_policy)
     if existing is not None:
         return
     # Capture canonical descendants, not generated child summaries. This
     # includes source facts underneath nested collections without compounding
     # lossy summaries or silently omitting overflowing branches.
     children = []
-    pending = list(repository.get_children(node.id, tenant_id=tenant_id))
+    pending = [node]
     seen = {node.id}
     while pending:
-        child = pending.pop(0)
-        if child.id in seen:
-            continue
-        seen.add(child.id)
-        children.append(child)
-        if len(children) > cfg.overview_max_children:
-            raise OverviewInputBudgetError(
-                "overview scope exceeds configured source budget; partition the scope"
-            )
-        pending.extend(repository.get_children(child.id, tenant_id=tenant_id))
+        parent = pending.pop(0)
+        # Bound database fanout as well as prompt construction. Deleted or
+        # historical hierarchy children cannot block a current overview.
+        for child in repository.get_children(parent.id, tenant_id=tenant_id,
+                active_only=True, limit=cfg.overview_max_children + 1):
+            if child.id in seen:
+                continue
+            if len(children) >= cfg.overview_max_children:
+                raise OverviewInputBudgetError(
+                    "overview scope exceeds configured source budget; partition the scope"
+                )
+            seen.add(child.id)
+            children.append(child)
+            pending.append(child)
     dependencies: list[dict[str, Any]] = []
     child_abstracts: list[dict[str, str]] = []
     child_relations: list[dict[str, Any]] = []
@@ -184,6 +207,7 @@ def consolidate_overview(
         dependencies=dependencies,
         model_metadata={
             "schema": "canonical-overview-v3",
+            "generation_policy": generation_policy,
             "input_fingerprint": hashlib.sha256(
                 json.dumps(
                     {"revision": node.revision, "dependencies": dependencies,
@@ -266,18 +290,26 @@ def enqueue_stale_overviews(
     control_plane: Any,
     tenant_id: str,
     limit: int = 200,
+    cfg: ConsolidationConfig | None = None,
+    model_cfg: CoreModelConfig | None = None,
 ) -> int:
     """Enqueue scopes whose latest overview does not match current revision."""
 
     with repository.transaction(tenant_id=tenant_id) as conn:
         rows = conn.execute(
             "SELECT n.id FROM memory_nodes n WHERE n.tenant_id = ? "
-            "AND n.status = 'ACTIVE' AND n.memory_type IN ('COLLECTION', 'PROJECT') "
+            "AND n.status = 'ACTIVE' AND n.memory_type IN ('COLLECTION', 'PROJECT', 'EPISODE') "
             "AND NOT EXISTS (SELECT 1 FROM memory_overviews o "
             "WHERE o.tenant_id = n.tenant_id AND o.scope_id = n.id "
-            "AND o.input_revision = n.revision AND o.model_metadata->>'schema' = 'canonical-overview-v3') "
+            "AND o.input_revision = n.revision AND o.model_metadata->>'schema' = 'canonical-overview-v3' "
+            + ("AND o.generation_policy = ? " if cfg is not None else "")
+            + "AND NOT EXISTS (SELECT 1 FROM memory_overview_dependencies d "
+            "LEFT JOIN memory_nodes s ON s.tenant_id=d.tenant_id AND s.id=d.memory_id "
+            "WHERE d.tenant_id=o.tenant_id AND d.overview_id=o.id AND "
+            "(s.id IS NULL OR s.status <> 'ACTIVE' OR s.revision <> d.input_revision "
+            "OR (d.version_id IS NOT NULL AND s.current_version_id IS DISTINCT FROM d.version_id)))) "
             "ORDER BY n.updated_at LIMIT ?",
-            (tenant_id, limit),
+            (tenant_id, overview_generation_policy(cfg, model_cfg), limit) if cfg is not None else (tenant_id, limit),
         ).fetchall()
     return sum(
         1

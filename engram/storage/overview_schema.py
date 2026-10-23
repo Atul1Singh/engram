@@ -62,7 +62,7 @@ OVERVIEW_SCHEMA = (
             UPDATE memory_nodes SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
               WHERE tenant_id = t AND id = affected.id;
           END IF;
-          IF affected.memory_type IN ('COLLECTION','PROJECT') AND affected.status = 'ACTIVE'
+          IF affected.memory_type IN ('COLLECTION','PROJECT','EPISODE') AND affected.status = 'ACTIVE'
             AND NOT (TG_TABLE_NAME = 'memory_nodes' AND TG_OP = 'DELETE' AND affected.id = source) THEN
             PERFORM engram_request_overview(t, affected.id);
           END IF;

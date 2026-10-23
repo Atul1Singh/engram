@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,6 +108,135 @@ def test_bulk_jsonl_dry_run_reports_rejections(client):
     assert job.json()["rejected_rows"][0]["row_number"] == 2
     rows = state.control_plane.get_conn().execute("SELECT event_id FROM events").fetchall()
     assert rows == []
+
+
+def _upload_body(fmt, fact):
+    if fmt == "jsonl":
+        return (json.dumps({"user": fact, "assistant": "Recorded."}) + "\n").encode()
+    if fmt == "csv":
+        return f"user,assistant\n{fact},Recorded.\n".encode()
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as archive:
+        archive.writestr("facts.md", fact)
+    return body.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["jsonl", "csv", "zip"])
+@pytest.mark.parametrize("session_id", [None, "shared-session"])
+def test_separate_uploads_keep_distinct_events(client, fmt, session_id):
+    c, state = client
+    data = {"file_format": fmt}
+    if session_id:
+        data["session_id"] = session_id
+    jobs = []
+    for fact in ("Alice works at Acme.", "Bob works at Beta."):
+        response = c.post(
+            "/api/v1/ingest/bulk", data=data,
+            files={"file": (f"facts.{fmt}", _upload_body(fmt, fact))},
+        )
+        assert response.status_code == 202
+        jobs.append(response.json())
+    assert jobs[0]["job_id"] != jobs[1]["job_id"]
+    assert jobs[0]["event_ids"] != jobs[1]["event_ids"]
+    events = [state.control_plane.get_event(job["event_ids"][0]) for job in jobs]
+    if session_id:
+        assert [event["session_id"] for event in events] == [session_id, session_id]
+    else:
+        assert events[0]["session_id"] != events[1]["session_id"]
+    assert "Bob works at Beta." in json.dumps(events[1]["payload"])
+
+
+@pytest.mark.parametrize("fmt", ["jsonl", "csv", "zip"])
+def test_keyed_upload_replays_job_and_rejects_different_bytes(client, fmt):
+    c, state = client
+    data = {"file_format": fmt, "idempotency_key": "upload-1"}
+    files = {"file": (f"facts.{fmt}", _upload_body(fmt, "Alice works at Acme."))}
+    first = c.post("/api/v1/ingest/bulk", data=data, files=files)
+    replay = c.post("/api/v1/ingest/bulk", data=data, files=files)
+    assert first.status_code == replay.status_code == 202
+    assert first.json()["job_id"] == replay.json()["job_id"]
+    assert first.json()["event_ids"] == replay.json()["event_ids"]
+    conflict = c.post(
+        "/api/v1/ingest/bulk", data=data,
+        files={"file": (f"facts.{fmt}", _upload_body(fmt, "Bob works at Beta."))},
+    )
+    assert conflict.status_code == 409
+    assert len(state.control_plane.get_conn().execute("SELECT * FROM bulk_jobs").fetchall()) == 1
+    assert len(state.control_plane.get_conn().execute("SELECT * FROM workflow_dispatches").fetchall()) == 1
+
+
+@pytest.mark.parametrize("change", [{"force_store": "true"}, {"session_id": "other"}, {"dry_run": "true"}])
+def test_keyed_upload_rejects_changed_processing_options(client, change):
+    c, _ = client
+    data = {"file_format": "jsonl", "idempotency_key": "upload-1"}
+    files = {"file": ("facts.jsonl", _upload_body("jsonl", "Alice"))}
+    assert c.post("/api/v1/ingest/bulk", data=data, files=files).status_code == 202
+    assert c.post("/api/v1/ingest/bulk", data={**data, **change}, files=files).status_code == 409
+
+
+def test_upload_rows_with_identical_turn_coordinates_remain_distinct(client):
+    c, state = client
+    rows = [
+        {"session_id": "same", "turn_pair": {
+            "user": {"content": fact, "turn_idx": 0},
+            "assistant": {"content": "Recorded.", "turn_idx": 1},
+        }} for fact in ("Alice", "Bob")
+    ]
+    body = "\n".join(json.dumps(row) for row in rows).encode()
+    response = c.post(
+        "/api/v1/ingest/bulk", files={"file": ("facts.jsonl", body)},
+    )
+    assert response.status_code == 202
+    assert len(set(response.json()["event_ids"])) == 2
+    assert len(state.control_plane.get_conn().execute("SELECT * FROM events").fetchall()) == 2
+
+
+def test_failed_upload_acceptance_rolls_back_receipt_events_and_dispatches(client, monkeypatch):
+    c, state = client
+    data = {"file_format": "jsonl", "idempotency_key": "upload-1"}
+    files = {"file": ("facts.jsonl", _upload_body("jsonl", "Alice"))}
+
+    def fail_save(**kwargs):
+        raise RuntimeError("simulated job write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.control_plane, "save_bulk_job", fail_save)
+        with pytest.raises(RuntimeError, match="simulated job write failure"):
+            c.post("/api/v1/ingest/bulk", data=data, files=files)
+    assert state.control_plane.get_conn().execute("SELECT * FROM events").fetchall() == []
+    assert state.control_plane.get_conn().execute("SELECT * FROM workflow_dispatches").fetchall() == []
+    assert c.post("/api/v1/ingest/bulk", data=data, files=files).status_code == 202
+
+
+def test_keyed_canonical_mixed_zip_reuses_code_archive_and_dispatch(client):
+    from engram.storage.memory_repository import MemoryRepository
+
+    c, state = client
+    state.cfg.canonical_memory.enabled = True
+    state.memory_repository = MemoryRepository(state.control_plane)
+    state.memory_repository.ensure_schema()
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as archive:
+        archive.writestr("facts.md", "Alice works at Acme.")
+        archive.writestr("hello.py", "def hello():\n    return 'hello'\n")
+    data = {"project_name": "example", "idempotency_key": "code-upload"}
+    files = {"file": ("example.zip", body.getvalue(), "application/zip")}
+    first = c.post("/api/v1/ingest/bulk", data=data, files=files)
+    replay = c.post("/api/v1/ingest/bulk", data=data, files=files)
+    assert first.status_code == replay.status_code == 202
+    assert first.json()["job_id"] == replay.json()["job_id"]
+    assert first.json()["event_ids"] == replay.json()["event_ids"]
+    assert len(first.json()["event_ids"]) == 2
+    dispatches = state.control_plane.get_conn().execute("SELECT * FROM workflow_dispatches").fetchall()
+    assert sorted(row["workflow_type"] for row in dispatches) == ["CODE_INGEST", "INGEST"]
+    archive_rows = state.control_plane.get_conn().execute(
+        "SELECT * FROM ingest_artifacts WHERE artifact_type = 'UPLOAD_ZIP'"
+    ).fetchall()
+    assert len(archive_rows) == 1
+    conflict = c.post(
+        "/api/v1/ingest/bulk", data={**data, "project_name": "another-project"}, files=files,
+    )
+    assert conflict.status_code == 409
 
 
 def test_bulk_csv_queues_durable_events(client):

@@ -309,7 +309,7 @@ def run_cascade(
             try:
                 rows, discovered = getattr(tools, name)(plan)
                 trace["records"] = len(rows)
-                if name == "semantic_memory_search":
+                if name in {"facts_search", "semantic_memory_search"}:
                     trace.update(tools.diagnostics)
                     md.degraded_sources.extend(
                         channel

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import uuid
@@ -21,8 +22,8 @@ from engram.codegraph import CODE_SUFFIXES, CodeSourceFile, analyze_project, att
 from engram.deps import get_state
 from engram.ingest.code_ingest import enqueue_code_archive
 from engram.projection_status import projection_status_for_event
+from engram.storage.idempotency import IdempotencyConflictError, request_pair_id
 from engram.tenancy import current_tenant_id
-from engram.uri import pair_id as pair_id_fn
 
 router = APIRouter(prefix="/api/v1/ingest/bulk", tags=["ingest"], dependencies=[AuthDep])
 
@@ -94,6 +95,9 @@ async def create_bulk_job(
     session_id: Annotated[str | None, Form()] = None,
     project_name: Annotated[str | None, Form()] = None,
     file_format: Annotated[Literal["jsonl", "csv", "zip"] | None, Form()] = None,
+    idempotency_key: Annotated[
+        str | None, Form(min_length=1, max_length=schemas.MAX_ID_LENGTH, pattern=r"^\S+$")
+    ] = None,
 ) -> BulkJobResponse:
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
@@ -102,13 +106,74 @@ async def create_bulk_job(
     if fmt is None:
         raise HTTPException(status_code=400, detail="cannot infer format; use jsonl, csv, or zip")
 
-    job_id = f"bulk-{uuid.uuid4().hex[:12]}"
+    state = get_state()
+    tenant_id = current_tenant_id()
+    try:
+        # The upload receipt, row events, code archive and job commit together.
+        # A concurrent retry waits on the unique receipt identity, then sees
+        # the fully committed job rather than creating another upload.
+        with state.control_plane.transaction():
+            job_id = f"bulk-{uuid.uuid4().hex}"
+            if idempotency_key is not None:
+                receipt_id, is_new = state.control_plane.record_event(
+                    pair_id=request_pair_id(idempotency_key, namespace="bulk-upload"),
+                    session_id=session_id,
+                    source=f"bulk_{fmt}",
+                    event_type="BULK_UPLOAD",
+                    initial_status="COMPLETE",
+                    payload={
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "filename": file.filename,
+                        "format": fmt,
+                        "dry_run": dry_run,
+                        "force_store": force_store,
+                        "project_name": project_name,
+                    },
+                    tenant_id=tenant_id,
+                    require_matching_payload=True,
+                )
+                job_id = f"bulk-{receipt_id}"
+                if not is_new:
+                    job = state.control_plane.get_bulk_job(job_id, tenant_id=tenant_id)
+                    if job is None:
+                        raise RuntimeError("accepted upload receipt has no bulk job")
+                    _refresh_bulk_job_status(state, job, tenant_id=tenant_id)
+                    return _bulk_response(job, state=state, tenant_id=tenant_id)
+            return _create_bulk_job(
+                state=state,
+                tenant_id=tenant_id,
+                raw=raw,
+                filename=file.filename,
+                fmt=fmt,
+                job_id=job_id,
+                dry_run=dry_run,
+                force_store=force_store,
+                session_id=session_id,
+                project_name=project_name,
+            )
+    except IdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _create_bulk_job(
+    *,
+    state: Any,
+    tenant_id: str,
+    raw: bytes,
+    filename: str | None,
+    fmt: Literal["jsonl", "csv", "zip"],
+    job_id: str,
+    dry_run: bool,
+    force_store: bool,
+    session_id: str | None,
+    project_name: str | None,
+) -> BulkJobResponse:
     source = f"bulk_{fmt}"
     code_sources: list[CodeSourceFile] = []
     if fmt == "jsonl":
-        accepted, rejected = _parse_jsonl(raw, default_session_id=session_id, source=source)
+        accepted, rejected = _parse_jsonl(raw, default_session_id=session_id or job_id, source=source)
     elif fmt == "csv":
-        accepted, rejected = _parse_csv(raw, default_session_id=session_id, source=source)
+        accepted, rejected = _parse_csv(raw, default_session_id=session_id or job_id, source=source)
     else:
         accepted, rejected, code_sources = _parse_zip(
             raw, job_id=job_id, default_session_id=session_id, source=source
@@ -118,8 +183,6 @@ async def create_bulk_job(
             status_code=400, detail=f"bulk upload is limited to {MAX_BULK_ROWS} rows"
         )
 
-    state = get_state()
-    tenant_id = current_tenant_id()
     if code_sources and not (project_name or "").strip():
         raise HTTPException(
             status_code=422,
@@ -187,17 +250,15 @@ async def create_bulk_job(
     if not dry_run:
         for item in accepted:
             req = item.request
-            pair = req.effective_pair()
-            user_idx = pair.user.turn_idx or 0
-            asst_idx = pair.assistant.turn_idx or (user_idx + 1)
-            pid = pair_id_fn(req.session_id or job_id, user_idx, asst_idx)
+            pid = request_pair_id(f"{job_id}:{item.row_number}", namespace="bulk-row")
             event_id, _ = state.control_plane.record_event(
                 pair_id=pid,
                 session_id=req.session_id,
                 source=req.source,
                 event_type="INGEST",
-                payload={**req.model_dump(), "force_store": force_store},
+                payload={**req.model_dump(mode="json", exclude={"idempotency_key"}), "force_store": force_store},
                 tenant_id=tenant_id,
+                require_matching_payload=True,
             )
             event_ids.append(event_id)
     if queue_code_ingest:
@@ -207,7 +268,7 @@ async def create_bulk_job(
                 job_id=job_id,
                 tenant_id=tenant_id,
                 project_name=(project_name or "").strip(),
-                filename=file.filename or "project.zip",
+                filename=filename or "project.zip",
                 content=raw,
             )
         )
@@ -225,7 +286,7 @@ async def create_bulk_job(
         job_id=job_id,
         tenant_id=tenant_id,
         source=source,
-        filename=file.filename,
+        filename=filename,
         dry_run=dry_run,
         status=status_text,
         total_count=len(accepted) + len(rejected) + len(code_sources),
@@ -246,7 +307,7 @@ async def create_bulk_job(
             "job_id": job_id,
             "tenant_id": tenant_id,
             "source": source,
-            "filename": file.filename,
+            "filename": filename,
             "dry_run": dry_run,
             "status": status_text,
             "total_count": len(accepted) + len(rejected) + len(code_sources),
@@ -289,7 +350,10 @@ def retry_failed_bulk_event(job_id: str, event_id: str) -> BulkEventResponse:
         raise HTTPException(status_code=409, detail="only failed upload items can be retried")
 
     if hasattr(state.control_plane, "retry_event") and state.cfg.temporal.enabled:
-        refreshed = state.control_plane.retry_event(event_id, tenant_id=tenant_id)
+        try:
+            refreshed = state.control_plane.retry_event(event_id, tenant_id=tenant_id)
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         if refreshed is None:
             raise HTTPException(status_code=409, detail="only failed upload items can be retried")
     else:
@@ -442,6 +506,14 @@ def _parse_zip(
         if f".{suffix}" in CODE_SUFFIXES:
             code_sources.append(CodeSourceFile(path=name, content=content))
             continue
+        if len(content) > schemas.MAX_CONTENT_LENGTH:
+            rejected.append(_reject(
+                logical_idx,
+                f"document {name!r} has {len(content)} characters; "
+                f"limit is {schemas.MAX_CONTENT_LENGTH}; split it before uploading",
+                name,
+            ))
+            continue
         try:
             req = schemas.IngestRequest(
                 session_id=default_session_id or job_id,
@@ -451,7 +523,7 @@ def _parse_zip(
                         content=f"Uploaded document: {name}", turn_idx=(logical_idx - 1) * 2
                     ),
                     assistant=schemas.TurnContent(
-                        content=content[: schemas.MAX_CONTENT_LENGTH],
+                        content=content,
                         turn_idx=(logical_idx - 1) * 2 + 1,
                     ),
                 ),
@@ -520,6 +592,7 @@ def _request_from_mapping(
     return schemas.IngestRequest(
         session_id=data.get("session_id") or default_session_id or f"bulk-session-{logical_idx}",
         source=data.get("source") or source,
+        entity_bindings=data.get("entity_bindings") or [],
         turn_pair=schemas.TurnPair(
             user=schemas.TurnContent(content=str(user), turn_idx=(logical_idx - 1) * 2),
             assistant=schemas.TurnContent(

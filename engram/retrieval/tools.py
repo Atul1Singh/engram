@@ -419,9 +419,36 @@ class MemoryTools:
             if plan.intent in {RetrievalIntent.HISTORY, RetrievalIntent.EVIDENCE}
             else RetrievalRoute.L1
         )
-        return _retrieve_route(
+        rows, discovered = _retrieve_route(
             self.ctx, self.ctx.repository(), plan, route, tenant_id=self.tenant_id
         )
+        hints_loader = getattr(self.ctx.repository(), "get_overview_claim_hints", None)
+        if plan.intent is not RetrievalIntent.OVERVIEW or not callable(hints_loader):
+            return rows, discovered
+        from engram.consolidation.canonical import overview_generation_policy
+        from engram.retrieval.domain import DiscoveryCandidate
+        from engram.retrieval.evidence import CanonicalVerifier
+        from engram.retrieval.orchestrator import (
+            _dedupe_verified,
+            _repository_hydrate,
+            _resolve_subject_ids,
+        )
+
+        hints = hints_loader(
+            _resolve_subject_ids(self.ctx.repository(), plan, tenant_id=self.tenant_id),
+            scope_names=plan.entity_hints,
+            generation_policy=overview_generation_policy(self.ctx.cfg.consolidation, self.ctx.cfg.core_model),
+            tenant_id=self.tenant_id, limit=plan.max_candidates,
+        )
+        candidates = [DiscoveryCandidate.from_row({"claim_id": identity,
+            "tenant_id": self.tenant_id}, retrieval_level="overview_hint") for identity in hints]
+        hydrated = _repository_hydrate(self.ctx.repository(), candidates, plan, tenant_id=self.tenant_id)
+        # A missing selected claim must never fall back to arbitrary body text.
+        hydrated = [row for row in hydrated if row.claim_id in hints]
+        verified = (self.ctx.verifier or CanonicalVerifier()).verify(hydrated,
+            plan=plan, tenant_id=self.tenant_id, require_stable_id=True, discovery=True)
+        self.diagnostics.update(overview_claim_hints=len(hints), overview_claims_verified=len(verified))
+        return _dedupe_verified([*verified, *rows])[:plan.max_candidates], discovered + len(hints)
 
     def semantic_memory_search(self, plan: RetrievalPlan) -> tuple[list[Any], int]:
         from engram.retrieval.orchestrator import _retrieve_route
