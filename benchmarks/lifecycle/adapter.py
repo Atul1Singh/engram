@@ -78,11 +78,13 @@ def readonly_context(state, tenant_id):
 
 
 def session_id(conversation_id, session):
-    return f"locomo-{conversation_id}-s{session:03d}"
+    prefix = "longmemeval" if conversation_id.startswith("lme-") else "locomo"
+    return f"{prefix}-{conversation_id}-s{session:03d}"
 
 
 def tenant_id(conversation_id):
-    return f"locomo-{conversation_id}"
+    prefix = "longmemeval" if conversation_id.startswith("lme-") else "locomo"
+    return f"{prefix}-{conversation_id}"
 
 
 def use_tenant(state, conversation_id):
@@ -115,6 +117,8 @@ def ingest_session(state, conversation, session, directory, progress):
     path = Path(directory)/"provenance.jsonl"
     accepted_index={r["dia_id"]:r for r in read(path) if r["conversation_id"]==conversation.id}
     for turn in turns:
+        from .preflight import check_provider_access
+        check_provider_access(directory)
         idx = turn.index * 2
         trace = Trace(f"ingest:{conversation.id}:{turn.dia_id}", component="ingestion")
         with capture(trace):
@@ -122,7 +126,7 @@ def ingest_session(state, conversation, session, directory, progress):
             # dialogue, and the gate receives native compaction when present.
             # Build it before accepting, without prematurely persisting a turn.
             request_state = replace(current, turns=[*current.turns, Turn("user",turn.content,turn.timestamp,idx)] if idx not in existing else [t for t in current.turns if t.turn_idx <= idx])
-            req = IngestRequest(session_id=sid, source="locomo", session_context=request_state.render(max_turns=10),session_summary=current.compacted, turn_pair=TurnPair(user=TurnContent(content=turn.content, timestamp=turn.timestamp, turn_idx=idx), assistant=TurnContent(content="", timestamp=turn.timestamp, turn_idx=idx+1)))
+            req = IngestRequest(idempotency_key=f"locomo:{conversation.id}:{turn.dia_id}", session_id=sid, source="locomo", session_context=request_state.render(max_turns=10),session_summary=current.compacted, turn_pair=TurnPair(user=TurnContent(content=turn.content, timestamp=turn.timestamp, turn_idx=idx), assistant=TurnContent(content="", timestamp=turn.timestamp, turn_idx=idx+1)))
             start = time.perf_counter()
             recorded=accepted_index.get(turn.dia_id)
             event=state.control_plane.get_event(recorded["event_id"],tenant_id=tid) if recorded else None

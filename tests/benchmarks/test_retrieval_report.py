@@ -66,7 +66,8 @@ def test_repeated_large_store_result_has_bounded_preview_and_raw_trace_digest():
     assert read["items"][0]["claims"]["total_count"] == 100
     assert len(read["items"][0]["claims"]["preview"]) == 10
     assert len(read["sample_result_sha256"]) == 64
-    assert len(json.dumps(result)) < 2000
+    assert len(json.dumps(result)) < 3000
+    assert result["token_measurements"]["database_returned_tokens"] > result["token_measurements"]["database_distinct_content_tokens"]
 
 
 def test_distinct_reads_of_same_operation_share_one_group():

@@ -80,6 +80,9 @@ def save(state, tenant_id, path, **metadata):
         stream.write(canonical(data))
     temp.replace(path)
     atomic(path.with_suffix(".manifest.json"), {**metadata, "tenant_id": tenant_id, "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "fingerprints": {k: checksum(data[k]) for k in ["postgres", "neo4j", "schema"]}, "counts": {name: len(rows) for name, rows in data["postgres"].items()}})
+    if metadata.get("verified"):
+        from .report import preserve_ingestion_metrics
+        preserve_ingestion_metrics(data, path)
     return data
 
 
@@ -92,7 +95,7 @@ def restore(state, path):
     with gzip.open(path, "rt") as stream:
         data = json.load(stream)
     tid = data["tenant_id"]
-    if not tid.startswith("locomo-"):
+    if not tid.startswith(("locomo-", "longmemeval-lme-")):
         raise RuntimeError("Unsafe checkpoint tenant")
     with psycopg.connect(cfg.event_ledger.dsn, row_factory=dict_row) as conn:
         schema = tables(conn)

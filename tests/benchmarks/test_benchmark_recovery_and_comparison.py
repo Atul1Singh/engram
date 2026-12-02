@@ -100,6 +100,7 @@ def test_unexecuted_and_duplicate_search_rows_are_rejected(tmp_path, change, mat
 def dispatch(identity, generation, kind="INGEST", tenant="one"):
     return dict(
         workflow_id=identity,
+        workflow_run_id="run-" + identity,
         generation=generation,
         aggregate_id="event",
         workflow_type=kind,
@@ -183,7 +184,7 @@ def test_temporal_history_collect_reads_actual_recovery_generation(tmp_path, mon
         store.mark_aggregate_dispatches_dead("INGEST", event, "failed")
         store.retry_event(event, tenant_id="tenant")
         with store.transaction() as conn:
-            conn.execute("UPDATE workflow_dispatches SET workflow_id='test-workflow-' || generation::text WHERE tenant_id=?", ("tenant",))
+            conn.execute("UPDATE workflow_dispatches SET workflow_id='test-workflow-' || generation::text, workflow_run_id='test-run-' || generation::text WHERE tenant_id=?", ("tenant",))
         async def fetch(config, rows):
             assert {r["generation"] for r in rows} == {1, 2}
             return [{**r, "workflow_status": "FAILED" if r["generation"] == 1 else "COMPLETED", "activities": []} for r in rows]

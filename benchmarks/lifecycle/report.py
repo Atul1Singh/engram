@@ -183,24 +183,39 @@ def extraction_counts(event, artifacts, legacy):
     def payload(key):
         value=artifacts.get((event["event_id"],key),{}).get("payload")
         return json.loads(value) if isinstance(value,str) else value
-    gate=payload("gate-v1")
-    raw,typed=payload("extract-v1"),payload("typed-v1")
+    plan = payload("processing-plan-v1")
+    keys = ({stage: stage + "-v1" for stage in ("gate", "extract", "typed")} if plan is None
+            else plan.get("keys", {}) if isinstance(plan, dict) else {})
+    gate=payload(keys.get("gate"))
+    raw,typed=payload(keys.get("extract")),payload(keys.get("typed"))
+    reviews = [payload(key) for (event_id, key) in artifacts
+               if event_id == event["event_id"] and key.startswith("claim-support-v1:")]
+    review = reviews[0] if len(reviews) == 1 and isinstance(reviews[0], dict) else None
     normalized=len(typed["triplets"]) if isinstance(typed,dict) and isinstance(typed.get("triplets"),list) else None
     if isinstance(raw,dict) and isinstance(raw.get("triplets"),list):
         count,source=len(raw["triplets"]),"CANONICAL_ARTIFACT"
     elif event["status"]=="GATED_SKIP":
         count,normalized,source=0,0,"GATED_SKIP_NO_EXTRACTION"
-    elif event["event_id"] in legacy:
+    elif plan is None and event["event_id"] in legacy:
         triplets=legacy[event["event_id"]].get("triplets")
         triplets=json.loads(triplets) if isinstance(triplets,str) else triplets
         count,source=(len(triplets),"LEGACY_EXTRACTION") if isinstance(triplets,list) else (None,"UNAVAILABLE")
     else:
         count,source=None,"UNAVAILABLE"
-    return {"extracted_triplets":count,"normalized_extracted_triplets":normalized,"extraction_count_source":source,"gate_store":gate.get("store") if isinstance(gate,dict) else None}
+    return {"extracted_triplets":count,"normalized_extracted_triplets":normalized,"extraction_count_source":source,"gate_store":gate.get("store") if isinstance(gate,dict) else None,
+            "processing_policy_fingerprint": plan.get("fingerprint") if isinstance(plan, dict) else None,
+            "processing_artifact_keys": keys,
+            "claim_verification_status": "RECORDED" if review else "NOT_REQUIRED_GATED_SKIP" if event["status"] == "GATED_SKIP" else "UNAVAILABLE",
+            **{f"claims_{name}": (review.get("counts") or {}).get(name) if review else 0 if event["status"] == "GATED_SKIP" else None
+               for name in ("accepted", "rejected", "deferred")}}
 
 
 def ingestion_rows(directory):
     index = {r["event_id"]: r for r in read(directory/"provenance.jsonl")}
+    saved_metrics = {}
+    for metric_path in (directory / "ingestion_metrics").glob("*.json"):
+        metric = json.loads(metric_path.read_text())
+        saved_metrics[metric["event_id"]] = metric
     latest = {}
     for path in [*directory.glob("checkpoints/*/*.json.gz"),*directory.glob("diagnostics/*/*.json.gz")]:
         meta=json.loads(path.with_suffix(".manifest.json").read_text())
@@ -211,15 +226,18 @@ def ingestion_rows(directory):
     rows = []
     provider_calls = [usage_record(r) for path in directory.glob("provider_attempts.*.jsonl") for r in iter_read(path,live=True) if r["state"] == "FINISHED" and r["component"] == "ingestion"]
     calls_by_workflow=defaultdict(list)
-    activity_histories={r["workflow_id"]:r for r in read(directory/"temporal_history_trace.jsonl")}
+    activity_histories={(r["workflow_id"], r.get("workflow_run_id")):r for r in read(directory/"temporal_history_trace.jsonl")}
     for call in provider_calls:
         if call.get("workflow_id"):
-            calls_by_workflow[call["workflow_id"]].append(call)
+            calls_by_workflow[(call["workflow_id"], call.get("workflow_run_id"))].append(call)
     for _,path in latest.values():
         with gzip.open(path,"rt") as stream:
             data=json.load(stream)
         pg = data["postgres"]
-        workflows = {r["aggregate_id"]:r["workflow_id"] for r in pg.get("workflow_dispatches",[]) if r["workflow_type"] == "INGEST"}
+        workflows = defaultdict(list)
+        for dispatch in pg.get("workflow_dispatches", []):
+            if dispatch["workflow_type"] == "INGEST":
+                workflows[dispatch["aggregate_id"]].append((dispatch.get("workflow_id"), dispatch.get("workflow_run_id")))
         extracted = {r["event_id"]:r for r in pg.get("extractions",[])}
         artifacts={(r["event_id"],r["artifact_key"]):r for r in pg.get("ingest_artifacts",[]) if r["artifact_type"]=="EXTRACTION"}
         for event in pg.get("events", []):
@@ -231,9 +249,15 @@ def ingestion_rows(directory):
             claims = [v for v in pg.get("memory_claims",[]) if v.get("source_event_id") == event["event_id"]]
             retained = payload.get("turn_pair",{}).get("user",{}).get("content","")
             from .ledger import digest
-            calls=calls_by_workflow.get(workflows.get(event["event_id"]),[])
+            runs = workflows.get(event["event_id"], [])
+            calls=[call for run in runs for call in calls_by_workflow.get(run, [])]
             extraction=extraction_counts(event,artifacts,extracted)
-            activities=activity_histories.get(workflows.get(event["event_id"]),{}).get("activities",[])
+            saved = saved_metrics.get(event["event_id"])
+            if saved and saved["payload_sha256"] != digest(payload):
+                raise RuntimeError("Archived ingestion metrics do not match the source payload")
+            if saved and extraction["extracted_triplets"] is None:
+                extraction = {**saved["metrics"], "measurement_checkpoint": saved["checkpoint"]}
+            activities=[activity for run in runs for activity in activity_histories.get(run, {}).get("activities", [])]
             activity_timings=defaultdict(float)
             for activity in activities:
                 if activity.get("schedule_to_terminal_ms") is not None:
@@ -245,6 +269,32 @@ def ingestion_rows(directory):
     present = {r["event_id"] for r in rows}
     rows.extend({**r,"status":"ACCEPTED_NOT_VERIFIED","raw_retention_verified":None} for key,r in index.items() if key not in present)
     return rows
+
+
+def preserve_ingestion_metrics(data, checkpoint):
+    """Preserve observed counts before native artifact retention removes rows.
+
+    The complete artifacts remain in the verified checkpoint; this small index
+    avoids rescanning every historical snapshot when rendering later reports.
+    """
+    from .ledger import digest
+    pg = data["postgres"]
+    artifacts = {(r["event_id"], r["artifact_key"]): r for r in pg.get("ingest_artifacts", [])
+                 if r["artifact_type"] == "EXTRACTION"}
+    legacy = {r["event_id"]: r for r in pg.get("extractions", [])}
+    root = Path(checkpoint).parents[2]
+    for event in pg.get("events", []):
+        if event["status"] not in {"COMPLETE", "GATED_SKIP"}:
+            continue
+        path = root / "ingestion_metrics" / (digest(event["event_id"]) + ".json")
+        if path.exists():
+            continue
+        metrics = extraction_counts(event, artifacts, legacy)
+        if metrics["extracted_triplets"] is None:
+            continue
+        payload = json.loads(event["payload"]) if isinstance(event["payload"], str) else event["payload"]
+        atomic(path, {"event_id": event["event_id"], "payload_sha256": digest(payload),
+                      "checkpoint": str(Path(checkpoint).relative_to(root)), "metrics": metrics})
 
 
 def paired(rows):
@@ -283,7 +333,7 @@ def ingestion_aggregates(rows):
             if ms is not None:
                 stages[stage].append(ms)
     counts={}
-    for field in ["extracted_triplets","normalized_extracted_triplets","new_memory_count","persisted_versions","persisted_claims"]:
+    for field in ["extracted_triplets","normalized_extracted_triplets","new_memory_count","persisted_versions","persisted_claims", "claims_accepted", "claims_rejected", "claims_deferred"]:
         counts[field+"_known_total"]=sum(r.get(field) or 0 for r in rows)
         counts[field+"_unknown_events"]=sum(r.get(field) is None for r in rows)
     return {"accepted_events":len(rows),"status_counts":dict(Counter(r["status"] for r in rows)),"raw_retention_verified_events":sum(r.get("raw_retention_verified") is True for r in rows),"raw_retention_failed_events":sum(r.get("raw_retention_verified") is False for r in rows),"raw_retention_unknown_events":sum(r.get("raw_retention_verified") is None for r in rows),"verified_complete_sessions":len(spans),"throughput_event_denominator":sum(count for count,_ in spans),"event_processing_span_seconds":elapsed,"events_per_second":sum(count for count,_ in spans)/elapsed if elapsed else None,"throughput_scope":"Sum of verified per-session first event acceptance to last event completion. Excludes benchmark QA pauses between sessions and subsequent session commit/consolidation readiness; includes ingestion backlogs and retries.","pipeline_latency_seconds":{f"p{p}":quantile([r.get("pipeline_latency_seconds") for r in rows],p/100) for p in [50,95,99]},"activity_stage_timings_ms":{stage:{"event_denominator":len(values),**{f"p{p}":quantile(values,p/100) for p in [50,95,99]}} for stage,values in stages.items()},**counts}

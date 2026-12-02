@@ -264,4 +264,9 @@ def make_row(evaluation, trace, provenance, result=None, *, run_id, git_sha, con
         row["abstention_diagnostic_source"] = "NATIVE_CONTROLLER_STATE"
     elif evaluation.track != "SEARCH_COMPARISON":
         row["abstention_diagnostic_source"] = "LEGACY_PHRASE_HEURISTIC"
+    from .token_accounting import summarize
+    measurement = summarize(trace.events, trace.calls)
+    row["context_token_measurement"] = measurement
+    from .token_accounting import SUMMARY_COLUMNS
+    row.update({key: measurement[key] for key in SUMMARY_COLUMNS})
     return safe(row)

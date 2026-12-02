@@ -335,6 +335,8 @@ def test_ingestion_passes_native_session_tail_without_qa(data,tmp_path,monkeypat
     progress=SimpleNamespace(state={},update=lambda **kwargs:None)
     adapter.ingest_session(state,source,source.sessions[0],tmp_path,progress)
     assert len(requests)==2
+    assert len({r.idempotency_key for r in requests}) == 2
+    assert requests[0].idempotency_key == f"locomo:{source.id}:{source.turns[0].dia_id}"
     assert requests[0].session_context=="USER: "+source.turns[0].content
     assert source.turns[0].content in requests[1].session_context
     assert source.turns[1].content in requests[1].session_context

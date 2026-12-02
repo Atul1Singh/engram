@@ -11,10 +11,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .ledger import append, known_provider_count, known_provider_tokens, safe
+from .ledger import append, atomic, known_provider_count, known_provider_tokens, safe
 
 CURRENT = contextvars.ContextVar("lifecycle_trace", default=None)
 OPERATION = contextvars.ContextVar("lifecycle_operation", default=None)
+PREPARED_CONTEXT = contextvars.ContextVar("lifecycle_prepared_context", default=None)
 _INSTALLED = False
 
 
@@ -74,7 +75,8 @@ def background():
     try:
         from temporalio import activity
         info = activity.info()
-        return {"workflow_id": info.workflow_id, "activity_id": info.activity_id, "activity_type": info.activity_type, "activity_attempt": info.attempt}
+        return {"workflow_id": info.workflow_id, "workflow_run_id": info.workflow_run_id,
+                "activity_id": info.activity_id, "activity_type": info.activity_type, "activity_attempt": info.attempt}
     except RuntimeError:
         return {"activity_type": "session_commit"}
 
@@ -121,6 +123,12 @@ def _sdk(original, provider, sdk_api):
                    **(OPERATION.get() or {})}
         if "instructions" in request:
             attempt["prompt_parts"] = {**attempt.get("prompt_parts", {}), "system_prompt":tokens(request["instructions"])}
+        if attempt["provider_role"] == "frontier":
+            from .token_accounting import measure_submission
+            measurement_started = time.perf_counter()
+            attempt["context_measurement"] = measure_submission(
+                request, trace.events, expected_context=PREPARED_CONTEXT.get(), method=attempt.get("method"))
+            attempt["context_measurement"]["measurement_latency_ms"] = (time.perf_counter() - measurement_started) * 1000
         _journal({**attempt, "state": "STARTED", "time_ns": time.time_ns()})
         started = time.perf_counter()
         try:
@@ -129,6 +137,13 @@ def _sdk(original, provider, sdk_api):
             return response
         except BaseException as error:
             attempt.update(status="FAILED", error=error_info(error), input_tokens=None, output_tokens=None, reasoning_tokens=None, cached_input_tokens=None, token_count_source="unavailable")
+            directory = os.environ.get("LOCOMO_TRACE_DIR")
+            if directory and trace.component != "provider_preflight" and getattr(error, "status_code", None) in {401, 403}:
+                path = Path(directory) / "provider_access_failure.json"
+                if not path.exists():
+                    atomic(path, {"status_code": error.status_code, "attempt_id": attempt["attempt_id"],
+                                  "component": trace.component, "trace_id": trace.identity,
+                                  "provider_role": attempt["provider_role"], "model": attempt["model"]})
             raise
         finally:
             attempt["latency_ms"] = (time.perf_counter() - started) * 1000
@@ -167,6 +182,7 @@ def instrument_provider(provider, role=None):
                              **info, "prompt_parts": {k: tokens(v) for k, v in kwargs.items() if k in {"system_prompt", "msc", "user_query", "user_prompt"}}}
                 with capture(trace):
                     token = OPERATION.set(operation)
+                    context_token = PREPARED_CONTEXT.set(kwargs.get("msc"))
                     started = time.perf_counter()
                     if method_name == "answer":
                         trace.emit("model_context", text=kwargs.get("msc", ""), phase=phase, operation_id=operation["operation_id"])
@@ -180,6 +196,7 @@ def instrument_provider(provider, role=None):
                         trace.emit("provider_error", method=method_name, phase=phase, error=error_info(error), operation_id=operation["operation_id"], latency_ms=(time.perf_counter() - started) * 1000)
                         raise
                     finally:
+                        PREPARED_CONTEXT.reset(context_token)
                         OPERATION.reset(token)
                         if existing is None and os.environ.get("LOCOMO_TRACE_DIR"):
                             append(Path(os.environ["LOCOMO_TRACE_DIR"]) / f"ingestion_trace.{os.getpid()}.jsonl", trace.to_dict())

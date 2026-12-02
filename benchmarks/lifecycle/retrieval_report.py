@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .ledger import digest, safe
+from .token_accounting import database_reads, summarize
 
 
 _PREVIEW_ITEMS = 10
@@ -43,6 +44,8 @@ def _readable(value):
 def question_retrieval(trace, *, answer_mode=None):
     """Distinguish database returns from the context actually sent to frontier."""
     sources = {"postgresql": [], "neo4j": [], "redis": []}
+    measured_reads, _ = database_reads(trace.events)
+    read_counts = {r["event_index"]: r for r in measured_reads["reads"]}
     labels = {
         "postgres_conversations": "postgresql",
         "postgres_canonical": "postgresql",
@@ -52,7 +55,7 @@ def question_retrieval(trace, *, answer_mode=None):
     groups = {}
     result_hashes = {}
     preview_hashes = {}
-    for event in trace.events:
+    for event_index, event in enumerate(trace.events):
         if event.get("kind") != "store" or event.get("store") not in labels:
             continue
         result = event.get("result")
@@ -72,6 +75,7 @@ def question_retrieval(trace, *, answer_mode=None):
                 "sample_result_sha256": None,
                 "error_count": 0,
                 "error": None,
+                "returned_content_tokens": 0,
             }
             sources[labels[event["store"]]].append(record)
             groups[key] = record
@@ -80,6 +84,7 @@ def question_retrieval(trace, *, answer_mode=None):
         record = groups[key]
         record["read_count"] += 1
         if "result" in event:
+            record["returned_content_tokens"] += read_counts[event_index]["returned_tokens"]
             record["returned_count"] = (record["returned_count"] or 0) + len(items)
             result_hashes[key].add(result_hash)
             record["distinct_result_count"] = len(result_hashes[key])
@@ -113,10 +118,15 @@ def question_retrieval(trace, *, answer_mode=None):
             "attempt_statuses": [call.get("status") for call in attempts],
             "submitted": bool(attempts),
             "context": event.get("text", ""),
+            "attempt_measurements": [{"attempt_id": c.get("attempt_id"),
+                                      "status": c.get("status"),
+                                      "measurement": c.get("context_measurement")}
+                                     for c in attempts],
         })
     return {
         **sources,
         "frontier_calls": frontier_calls,
         "answer_mode": answer_mode,
         "trace_id": trace.identity,
+        "token_measurements": summarize(trace.events, trace.calls),
     }

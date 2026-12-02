@@ -55,6 +55,46 @@ def test_complete_scorer_and_reference_are_verified():
     assert functions == {"normalize_answer", "f1_score", "f1", "eval_question_answering"}
 
 
+def test_context_tokens_export_per_attempt_and_cache_without_rebilling(tmp_path):
+    from benchmarks.lifecycle.token_accounting import measure_submission
+    from engram.tokens import count_tokens_exact
+    source, output = tmp_path / "source", tmp_path / "report"
+    source.mkdir()
+    atomic(source / "run_manifest.json", {"profile": "pilot", "report_schema_version": 3})
+    text = "Alice moved in June. हिंदी 😀"
+    msc = "## Session context (not canonical memory)\n" + text
+    request = {"instructions": "Use sources.", "input": f"<msc>\n{msc}\n</msc>\n\n<user_query>\nWhen?\n</user_query>"}
+    store = {"kind": "store", "store": "postgres_conversations", "function": "search",
+             "result": [{"event_id": "e1", "content": text}]}
+    call = sdk_call(request=request, context_measurement=measure_submission(request, [store]))
+    events = [store, {"kind": "provider_result", "method": "answer", "operation_id": "op",
+                      "result": {"verdict": "ANSWER", "answer": "June"}}]
+    journals(source, [call], events)
+    assert generate_details(source, output, rows=[sample_row()])["observed_execution_status"] == "CAPTURE_COMPLETE"
+    with (output / "management.csv").open() as stream:
+        row = next(csv.DictReader(stream))
+    assert int(row["DB Returned Content Tokens (Local)"]) == count_tokens_exact(text)
+    assert int(row["Frontier Submitted Context Tokens (Local)"]) == count_tokens_exact(msc)
+    assert int(row["Final Answer Context Tokens (Local)"]) == count_tokens_exact(msc)
+    with (output / "token_attempts.csv").open() as stream:
+        attempt = next(csv.DictReader(stream))
+    assert attempt["provider_input_tokens"] == "10"  # Never replace billing with local counts.
+    assert int(attempt["submitted_retrieved_context_tokens"]) == count_tokens_exact(text)
+    original = (output / "token_attempts.csv").read_bytes()
+    generate_details(source, output, rows=[sample_row()])
+    assert (output / "token_attempts.csv").read_bytes() == original
+
+
+def test_new_report_cannot_publish_missing_context_measurements(tmp_path):
+    source, output = tmp_path / "source", tmp_path / "report"
+    source.mkdir()
+    atomic(source / "run_manifest.json", {"profile": "pilot", "report_schema_version": 3})
+    journals(source, [sdk_call()])
+    result = generate_details(source, output, rows=[sample_row()])
+    assert result["context_measurement_failures"] == ["a"]
+    assert result["observed_execution_status"] == "INCOMPLETE"
+
+
 def test_empty_scorer_cannot_pass_parity(tmp_path):
     base = Path("benchmarks/lifecycle/vendor")
     for name in ("provenance.json", "evaluation.py.reference"):
