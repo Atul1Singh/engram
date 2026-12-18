@@ -3524,7 +3524,7 @@ class MemoryRepository:
 
     def get_children(
         self, parent_id: uuid.UUID, *, tenant_id: str | None = None,
-        active_only: bool = False, limit: int | None = None,
+        active_only: bool = False, limit: int | None = None, offset: int = 0,
     ) -> list[MemoryNode]:
         tenant = self._tenant(tenant_id)
         rows = (
@@ -3535,8 +3535,10 @@ class MemoryRepository:
                 "WHERE h.tenant_id = ? AND h.parent_id = ? "
                 + ("AND n.status = 'ACTIVE' " if active_only else "")
                 + "ORDER BY h.position NULLS LAST, n.canonical_name NULLS LAST, n.id"
-                + (" LIMIT ?" if limit is not None else ""),
-                (tenant, parent_id, max(1, limit)) if limit is not None else (tenant, parent_id),
+                + (" LIMIT ?" if limit is not None else "")
+                + (" OFFSET ?" if offset else ""),
+                (*((tenant, parent_id, max(1, limit)) if limit is not None else (tenant, parent_id)), max(0, offset))
+                if offset else ((tenant, parent_id, max(1, limit)) if limit is not None else (tenant, parent_id)),
             )
             .fetchall()
         )

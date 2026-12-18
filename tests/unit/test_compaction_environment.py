@@ -121,6 +121,10 @@ def test_api_and_durable_chat_share_effective_policy(tmp_path, monkeypatch):
 def test_benchmark_preparation_freezes_effective_values(tmp_path, monkeypatch):
     from benchmarks.lifecycle.infrastructure import prepare
     p = config_file(tmp_path)
+    data = yaml.safe_load(p.read_text())
+    data["canonical_memory"] = {"enabled": True, "require_temporal": True,
+                                "evidence_mode": "enforce", "allow_filesystem_runtime": False}
+    p.write_text(yaml.safe_dump(data))
     (tmp_path / ".env").write_text("ENGRAM_SESSION_COMPACTION_TRIGGER_TOKENS=24000\nENGRAM_RETRIEVAL_QUALITY_MODE=enforce\n")
     directory = tmp_path / "run"
     prepare(directory, p, "engram-lifecycle-config-test")

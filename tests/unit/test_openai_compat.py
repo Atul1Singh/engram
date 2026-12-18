@@ -18,13 +18,13 @@ from engram.models.providers import (
 from engram.models.request_context import model_request_session, opencode_headers
 
 
-def test_build_core_defaults_to_muse_spark_responses_adapter():
+def test_build_core_defaults_to_hy4_flash_responses_adapter():
     cfg = CoreModelConfig(api_key="x")
     p = build_core_provider(cfg)
     from engram.models.providers.openai_compat import OpenAIResponsesCoreProvider
 
     assert isinstance(p, OpenAIResponsesCoreProvider)
-    assert p.cfg.model_path == "muse-spark-1.3-contributor"
+    assert p.cfg.model_path == "hy4-flash"
     assert p.cfg.api_base == "https://opencode.ai/zen/go/v1"
 
 

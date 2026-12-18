@@ -278,7 +278,11 @@ def _call_extract(
     prompt = prompts.render("extract", turn_pair=turn_pair, session_context=session_context)
     if source_context is not None:
         import json
-        prompt += ("\nFor EVERY triplet include source_span={role:user|assistant,quote:EXACT original text,start:zero-based character offset}. "
+        prompt += ("\nFor EVERY triplet include source_span={source_ref:user|assistant}. "
+                   "These are server-issued references to the complete ORIGINAL message. "
+                   "Choose the message that explicitly supports the claim. The server binds "
+                   "the exact quotation and character coordinates; do not calculate offsets "
+                   "or rewrite quotations. Never reference an empty message. "
                    "Use the source timestamp to interpret relative dates, not the current date. "
                    "Preserve occurrence time separately from assertion/validity time. "
                    "Do not infer new facts from an assistant response or from preceding context alone. "
@@ -287,10 +291,27 @@ def _call_extract(
                    "attributes explicitly present in the source. Never guess identities or IDs. "
                    "If attribution between same-name entities is ambiguous, omit that claim. "
                    "Original source metadata:\n" + json.dumps(source_context, ensure_ascii=False, default=str))
-    result = ctx.core.complete(
-        system_prompt=prompt,
-        user_prompt="Respond with a JSON object matching the schema.",
-    )
+    kwargs = {"system_prompt": prompt, "user_prompt": "Respond with a JSON object matching the schema. Keep resolved_text concise; do not copy the entire conversation."}
+    if source_context is not None:
+        span_schema = {"type": "object", "required": ["source_ref"], "additionalProperties": False,
+                       "properties": {"source_ref": {"type": "string", "enum": [role for role, value in source_context.items() if value.get("content", "").strip()]}}}
+        triplet_schema = {"type": "object", "required": ["subject", "relation", "object", "source_span"],
+                          "properties": {"subject": {"type": ["string", "object"]}, "relation": {"type": "string"},
+                                         "object": {}, "confidence": {"type": "number"}, "source_span": span_schema}}
+        kwargs["output_schema"] = {
+            "type": "object", "required": ["resolved_text", "triplets", "l0_abstract"],
+            "properties": {"resolved_text": {"type": "string"}, "l0_abstract": {"type": "string"},
+                           "triplets": {"type": "array", "items": triplet_schema}}
+        }
+    # Extraction has variable output size. A single bounded retry gives truncated
+    # structured output room to finish, without retrying authentication/quota errors.
+    try:
+        result = ctx.core.complete(**kwargs)
+    except CoreModelError as error:
+        if "no visible output" not in str(error) and "parse JSON" not in str(error):
+            raise
+        kwargs["user_prompt"] += " Return a compact object with at most 24 atomic triplets."
+        result = ctx.core.complete(**kwargs, max_tokens=min(max(ctx.cfg.core_model.max_tokens * 4, 8192), 16384))
     out = result.output
     if not isinstance(out, dict):
         raise CoreModelError(f"extract returned non-object: {result.raw_text[:200]}")
@@ -298,8 +319,24 @@ def _call_extract(
     out.setdefault("triplets", [])
     out.setdefault("l0_abstract", turn_pair["assistant"][:200])
     if source_context is not None:
-        from engram.ingest.provenance import validate_extraction
-        out = validate_extraction(out, source_context)
+        from engram.ingest.provenance import bind_source_references
+        try:
+            out = bind_source_references(out, source_context)
+        except ValueError as error:
+            # One correction, still checked against exact original source text.
+            # The factual verification phase remains authoritative for every claim.
+            repaired = ctx.core.complete(
+                system_prompt=prompt,
+                user_prompt="The extraction had invalid source coordinates. Re-extract using ONLY source_span={source_ref:user|assistant} for each triplet. Do not quote or calculate offsets. Omit unsupported claims. Return compact valid JSON.",
+                max_tokens=min(max(ctx.cfg.core_model.max_tokens * 4, 8192), 16384),
+                output_schema=kwargs["output_schema"],
+            )
+            if not isinstance(repaired.output, dict):
+                raise CoreModelError("source correction returned a non-object") from error
+            out = bind_source_references(repaired.output, source_context)
+            out.setdefault("resolved_text", turn_pair["assistant"])
+            out.setdefault("triplets", [])
+            out.setdefault("l0_abstract", turn_pair["assistant"][:200])
     return out
 
 

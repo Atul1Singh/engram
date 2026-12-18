@@ -71,6 +71,7 @@ def _payload(t) -> TenantPayload:
 
 
 def _actor(request: Request) -> str:
+    
     """Hash of the admin bearer token — never logs the raw key."""
     authz = (request.headers.get("authorization") or "").split(" ", 1)[-1]
     if not authz:

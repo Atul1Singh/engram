@@ -65,6 +65,16 @@ services:
       neo4j: {condition: service_started}
       redis: {condition: service_started}
       temporal: {condition: service_started}
+  preflight:
+    image: ${LOCOMO_IMAGE}
+    healthcheck: {disable: true}
+    env_file: ["${LOCOMO_RUNTIME_DIR}/credentials.env"]
+    environment: *environment
+    volumes: *volumes
+    command: [python, -m, benchmarks.lifecycle.preflight]
+    working_dir: /workspace
+    user: ${LOCOMO_UID}:${LOCOMO_GID}
+    mem_limit: 512m
   worker:
     image: ${LOCOMO_IMAGE}
     healthcheck: {disable: true}
@@ -99,7 +109,7 @@ services:
     user: ${LOCOMO_UID}:${LOCOMO_GID}
     # Full lossless traces can exceed 4 GiB while being serialized/archived.
     mem_limit: 10g
-    command: [python, -m, benchmarks.lifecycle.runner]
+    command: [python, -m, "${ENGRAM_BENCHMARK_DRIVER:-benchmarks.lifecycle.runner}"]
     depends_on:
       init: {condition: service_completed_successfully}
   scoring:

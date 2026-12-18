@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import pairwise
 from typing import Any
+from uuid import UUID
 
 from engram import tokens
 from engram.retrieval.domain import RetrievalIntent, RetrievalPlan, RetrievalRoute, TemporalKind
@@ -185,6 +186,138 @@ class MemoryTools:
         self.tenant_id = tenant_id
         self.session_id = session_id
         self.diagnostics: dict[str, Any] = {}
+
+    def original_action_turns(self, plan, verified):
+        """Recover original user turns for bounded action questions."""
+        getter = getattr(self.ctx.control_plane, "get_event", None)
+        if not callable(getter) or len(plan.entity_hints) != 1 or plan.temporal_scope.kind.value != "current":
+            return []
+        actor = re.escape(plan.entity_hints[0])
+        question = re.fullmatch(rf"what did {actor} ([a-z]{{4,}})\?", plan.query.strip(), re.I)
+        if not question:
+            return []
+        action = question[1].casefold()
+        stem = action.removesuffix("e")
+        action_pattern = re.compile(rf"\b(?:{action}|{action}s|{action}es|{stem}ed|{stem}ing)\b", re.I)
+        speaker = re.compile(rf"(?:\[[^\]\n]+\]\s*)?{actor}:\s*", re.I)
+        episodes = {}
+        for row in verified:
+            event_id = (row.model_extra or {}).get("episode_source_event_id")
+            if not event_id or row.tenant_id != self.tenant_id or row.claim_id:
+                continue
+            user_text = row.content.removeprefix("User: ").split("\nAssistant:", 1)[0]
+            match = speaker.match(user_text)
+            if (row.content.startswith("User: ") and match
+                    and action_pattern.search(user_text[match.end():].split("\nShared image caption:", 1)[0])):
+                episodes.setdefault(event_id, user_text)
+                if len(episodes) == 8:
+                    break
+        records = []
+        for event_id, expected in episodes.items():
+            event = getter(event_id, tenant_id=self.tenant_id)
+            if not event or event.get("tenant_id") != self.tenant_id or event.get("event_id") != event_id:
+                continue
+            user_turn = ((event.get("payload") or {}).get("turn_pair") or {}).get("user") or {}
+            if event.get("event_type") in {"INGEST", "QUERY"} and user_turn.get("content") == expected:
+                records.append(event)
+        return [item for item in _pack_records(records, 0, tenant_id=self.tenant_id, defer_packing=True).items
+                if item.role == "user"]
+
+    def unique_acquisition_turn(self, question, alias, candidate_ids):
+        """Find direct source evidence for an acquisition without merging aliases."""
+        name = re.escape(alias)
+        requested = re.fullmatch(
+            rf"when did ([a-z][\w-]*(?: [a-z][\w-]*){{0,2}}) (?:get|adopt) {name}\?",
+            question.strip(), re.I,
+        )
+        if not requested or not 2 <= len(candidate_ids) <= 8:
+            return []
+        get_event = getattr(self.ctx.control_plane, "get_event", None)
+        get_memory = getattr(self.ctx.repository(), "get_memory", None)
+        if not callable(get_event) or not callable(get_memory):
+            return []
+        owner = re.compile(rf"(?:\[[^\]\n]+\]\s*)?{re.escape(requested[1])}:\s*", re.I)
+        acquisition = re.compile(
+            rf"\bI (?:got|adopted) (?:{name}\b(?=\s*[.!?]|\s*$|\s+(?:yesterday|today|last|on|in)\b)"
+            rf"|an? (?:dog|puppy|cat|kitten|pet)\b[^.!?\n]*[.!?]\s+"
+            rf"(?:his|her|its) name(?: is|'s|’s) {name}\b)",
+            re.I,
+        )
+        records = {}
+        for candidate_id in candidate_ids:
+            node = get_memory(UUID(candidate_id), tenant_id=self.tenant_id)
+            if (not node or node.tenant_id != self.tenant_id or node.memory_type != "ENTITY"
+                    or not node.origin_event_id or (node.canonical_name or "").casefold() != alias.casefold()):
+                return []
+            event = get_event(node.origin_event_id, tenant_id=self.tenant_id)
+            if (not event or event.get("tenant_id") != self.tenant_id
+                    or event.get("event_id") != node.origin_event_id
+                    or event.get("event_type") not in {"INGEST", "QUERY"}):
+                return []
+            user = ((event.get("payload") or {}).get("turn_pair") or {}).get("user") or {}
+            text = user.get("content") or ""
+            speaker = owner.match(text)
+            if not speaker:
+                continue
+            body = text[speaker.end():].split("\nShared image caption:", 1)[0]
+            if acquisition.search(body):
+                records[node.origin_event_id] = [event]
+            elif naming := re.match(rf"(his|her|its) name(?: is|'s|’s) {name}\b(?!['’]s\b)", body, re.I):
+                exchange = self._acquisition_naming_exchange(event, owner, naming[1], get_event)
+                if exchange:
+                    records[node.origin_event_id] = exchange
+        if len(records) != 1:
+            return []
+        exchange = next(iter(records.values()))
+        if len(exchange) > 1:
+            bundle = "reference:" + exchange[-1]["event_id"]
+            exchange = [{**event, "reference_bundles": [bundle]} for event in exchange]
+        result = _pack_records(exchange, 0, tenant_id=self.tenant_id, defer_packing=True)
+        return [item for item in result.items if item.role == "user"]
+
+    def _acquisition_naming_exchange(self, event, owner, pronoun, get_event):
+        adjacent = getattr(self.ctx.control_plane, "adjacent_session_events", None)
+        if not callable(adjacent) or not event.get("session_id"):
+            return []
+
+        def previous(anchor):
+            found = [
+                row for row in adjacent(anchor["event_id"], tenant_id=self.tenant_id)
+                if row["anchor_idx"] - row["turn_idx"] in (1, 2)
+            ]
+            if len(found) != 1:
+                return None
+            record = get_event(found[0]["event_id"], tenant_id=self.tenant_id)
+            if (record and record.get("event_id") == found[0]["event_id"]
+                    and record.get("tenant_id") == self.tenant_id
+                    and record.get("session_id") == event["session_id"]
+                    and record.get("event_type") in {"INGEST", "QUERY"}):
+                return record, found[0]["anchor_idx"] - found[0]["turn_idx"]
+            return None
+
+        prompt = previous(event)
+        if prompt is None:
+            return []
+        question, step = prompt
+        prior = previous(question)
+        if prior is None or prior[1] != step:
+            return []
+        statement = prior[0]
+        question_text = ((question.get("payload") or {}).get("turn_pair") or {}).get("user", {}).get("content") or ""
+        statement_text = ((statement.get("payload") or {}).get("turn_pair") or {}).get("user", {}).get("content") or ""
+        speaker = owner.match(statement_text)
+        object_pronoun = {"her": "her", "his": "him", "its": "it"}[pronoun.casefold()]
+        asks_name = re.search(
+            rf"\b(?:what(?: is|'s|’s) {pronoun} name|what did you name {object_pronoun})\?",
+            question_text, re.I,
+        )
+        if (speaker and not owner.match(question_text)
+                and re.match(r"(?:\[[^\]\n]+\]\s*)?[^:\n]+:\s*", question_text)
+                and asks_name
+                and re.search(r"\bI (?:just )?(?:adopted|got) (?:a|an|this) (?:[a-z-]+ ){0,2}(?:pup|puppy|dog|cat|kitten|pet)\b",
+                              statement_text[speaker.end():].split("\nShared image caption:", 1)[0], re.I)):
+            return [statement, question, event]
+        return []
 
     def current_session_search(self, supplied_context: str | None) -> ConversationContext:
         cfg = self.ctx.cfg.retrieval
@@ -471,7 +604,10 @@ class MemoryTools:
             return [], 0
         if not callable(getattr(self.ctx.repository(), "resolve_aliases", None)):
             return [], 0
-        ids = _resolve_subject_ids(self.ctx.repository(), plan, tenant_id=self.tenant_id)
+        resolution = {}
+        ids = _resolve_subject_ids(self.ctx.repository(), plan, tenant_id=self.tenant_id,
+                                  allow_ambiguous=True, diagnostics=resolution)
+        self.diagnostics.update(resolution)
         if not ids:
             return [], 0
         history = plan.temporal_scope.kind not in {TemporalKind.CURRENT, TemporalKind.ANY}
@@ -518,7 +654,7 @@ class MemoryTools:
                 for value in (edge.subject_id, edge.memory_id, edge.object_entity_id)
                 if value
             }
-            if len(ids) > 1 and not {str(value) for value in ids} <= path_nodes:
+            if any(not set(group).intersection(path_nodes) for group in resolution.get("seed_groups", [])):
                 continue
             surviving = {edge.claim_id for edge in evidence}
             if expected <= surviving:

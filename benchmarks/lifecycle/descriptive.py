@@ -23,8 +23,12 @@ from .dataset import load
 from .export_calc import compact_context
 from .ledger import atomic, expand_trace, iter_read, safe
 from .observer import summarize_usage
+from .token_accounting import ATTEMPT_COLUMNS, POLICY as TOKEN_POLICY, database_reads, measure_submission
 
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
+TOKEN_COLUMNS = ["DB Returned Content Tokens (Local)", "DB Distinct Content Tokens (Local)",
+                 "Frontier Submitted Context Tokens (Local)", "Frontier Submitted Retrieved Tokens (Local)",
+                 "Final Answer Context Tokens (Local)", "Context Token Status"]
 EXTRA_COLUMNS = [
     "Question ID", "Evaluation ID", "Core Model", "Frontier Model",
     "Query Input Tokens", "Query Output Tokens", "Known Query Tokens",
@@ -217,9 +221,11 @@ class JournalIndex:
 
 def _detail(row, index, question, conversation, destination=None):
     calls, reads, contexts, events, archives = [], [], [], [], []
+    read_measurements = []
     for trace_id in index.trace_ids(row):
         trace = index.trace(trace_id)
         trace_events = trace.get("events", []) if trace else []
+        read_measurements.append(database_reads(trace_events)[0])
         reference = _archive_reference(index, trace_id, trace, destination) if trace else None
         if reference:
             archives.append(reference)
@@ -248,6 +254,16 @@ def _detail(row, index, question, conversation, destination=None):
             call["request_sha256"] = _hash(_dump(call["request"])) if call["request_status"] == "CAPTURED" else None
             call["response_sha256"] = _hash(call["response_text"]) if isinstance(call.get("response_text"), str) else None
             call["known_total_tokens"] = summarize_usage([call])["known_total_tokens"]
+            if call["provider_role"] == "frontier" and not call.get("context_measurement") and isinstance(call.get("request"), dict):
+                # Recover the submitted text from old requests without inventing
+                # the order of historical reads relative to the submission.
+                measured = measure_submission(call["request"], [], method=method)
+                measured.update(database_scope_status="UNAVAILABLE_HISTORICAL_ORDER",
+                                database_returned_tokens=None, database_distinct_content_tokens=None,
+                                database_by_store=None, source_matches=[],
+                                mapping_status="UNAVAILABLE_HISTORICAL_ORDER",
+                                submitted_source_text_tokens_lower_bound=None)
+                call["context_measurement"] = measured
             try:
                 call["parsed_response"] = json.loads(call.get("response_text") or "")
             except (ValueError, TypeError):
@@ -289,6 +305,27 @@ def _detail(row, index, question, conversation, destination=None):
     final_calls = [c for c in calls if c["produced_final_answer"]]
     link_status = "NO_FRONTIER_GENERATION" if deterministic else "VERIFIED" if final_calls else "NOT_APPLICABLE" if row["benchmark_track"] == "SEARCH_COMPARISON" else "UNAVAILABLE"
     whole = summarize_usage(calls)
+    frontier = [c for c in calls if c["provider_role"] == "frontier"]
+    measured = [c.get("context_measurement") or {} for c in frontier]
+    token_summary = {"policy": TOKEN_POLICY,
+                     "database_returned_tokens": sum(m["database_returned_tokens"] for m in read_measurements),
+                     "database_distinct_content_tokens": sum(m["database_distinct_content_tokens"] for m in read_measurements),
+                     "distinct_scope": "per store within each evaluation submission trace",
+                     "frontier_submission_count": len(frontier),
+                     "context_unavailable_attempts": sum(m.get("submitted_context_tokens") is None for m in measured)}
+    for field in ("submitted_context_tokens", "submitted_retrieved_context_tokens", "submitted_source_text_tokens_lower_bound"):
+        values = [m.get(field) for m in measured]
+        token_summary[field] = sum(values) if all(v is not None for v in values) else None
+    actual_final = [c for c in final_calls if c.get("status") == "RETURNED"
+                    and isinstance(c.get("parsed_response"), dict)
+                    and c["parsed_response"].get("answer") == row.get("prediction")]
+    final_measurement = (actual_final[-1].get("context_measurement") or {}) if actual_final else {}
+    token_summary["final_answer_context_tokens"] = 0 if deterministic else final_measurement.get("submitted_context_tokens")
+    token_summary["final_context_attempt_id"] = actual_final[-1]["attempt_id"] if actual_final else None
+    token_summary["status"] = "NOT_EXECUTED" if row.get("status") == "NOT_EXECUTED" else "PARTIAL" if token_summary["context_unavailable_attempts"] or any(m.get("submitted_retrieved_context_tokens") is None for m in measured) else "MEASURED" if frontier else "NO_FRONTIER_SUBMISSION"
+    if row.get("status") == "NOT_EXECUTED":
+        token_summary = {k: None if k.endswith("_tokens") or k == "frontier_submission_count" else v
+                         for k, v in token_summary.items()}
     recorded = row.get("known_total_tokens")
     reconciliation = "IN_PROGRESS_OR_NOT_EXECUTED" if row.get("status") == "NOT_EXECUTED" else "MATCH" if calls and recorded == whole["known_total_tokens"] else "MISMATCH" if calls and recorded is not None else "NOT_CAPTURED" if recorded else "MATCH"
     evidence = []
@@ -305,6 +342,7 @@ def _detail(row, index, question, conversation, destination=None):
             "retrieval": row.get("retrieval_context"), "source_reads": reads,
             "model_contexts": contexts, "operations": [_preview(e) for e in events],
             "model_calls": calls, "trace_archives": archives,
+            "database_frontier_tokens": token_summary,
             "answer_link_status": link_status, "final_answer_operation": final_identity,
             "query_usage": whole, "answer_producing_usage": summarize_usage(answer_calls),
             "final_answer_usage": summarize_usage(final_calls) if final_calls or deterministic else None,
@@ -326,7 +364,17 @@ def _detail_html(detail, related):
         f"The verified provider subtotal is {detail['query_usage']['known_total_tokens']} tokens; "
         f"{detail['query_usage']['unknown_usage_calls']} attempts have unknown usage.") + '</p>'
     content += '<p class="note">Returned candidates and supplied context are shown separately. Store and operation previews are bounded; complete results are in the lossless trace archives below. Model requests and responses are shown in full. Evidence coverage does not establish which claims caused the answer. Historical fields absent from journals remain unavailable.</p>'
+    measurement = detail["database_frontier_tokens"]
+    content += '<h2>Database content passed to frontier</h2><table><tr><th>Measurement</th><th>Local tokens</th></tr>'
+    for label, key in [("Database-returned source content (repeated reads included)", "database_returned_tokens"),
+                       ("Distinct database source content (per store and trace)", "database_distinct_content_tokens"),
+                       ("Submitted total context (all frontier attempts)", "submitted_context_tokens"),
+                       ("Submitted retrieved sections (all frontier attempts)", "submitted_retrieved_context_tokens"),
+                       ("Final answer-producing submission context", "final_answer_context_tokens")]:
+        content += '<tr><td>' + _escape(label) + '</td><td>' + _escape(measurement.get(key)) + '</td></tr>'
+    content += '</table><p class="note">Local cl100k_base counts; provider usage below is authoritative for billing. SDK submission attempts do not prove provider receipt after a transport failure. Missing measurements remain unavailable.</p>'
     content += '<h2>Tokens and timing</h2>' + _pre({
+        "database_to_frontier_local_counts": detail["database_frontier_tokens"],
         "whole_query": detail["query_usage"], "answer_producing": detail["answer_producing_usage"],
         "final_answer": detail["final_answer_usage"], "recorded_query_tokens": row.get("total_tokens"),
         "response_seconds": row.get("total_latency_ms", 0) / 1000 if row.get("total_latency_ms") is not None else None,
@@ -398,13 +446,15 @@ def generate_details(source, destination=None, *, rows=None, management=None):
         related.setdefault(row["qa_id"], []).append(row)
     records, updated_management, compact_management = [], [], []
     totals, mismatches, uncaptured = Counter(), [], []
-    missing_calls, unknown_roles = [], []
+    missing_calls, unknown_roles, context_failures = [], [], []
     cache_path = destination / "report_cache.json"
-    implementation_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    from . import token_accounting
+    implementation_hash = hashlib.sha256(Path(__file__).read_bytes() + Path(token_accounting.__file__).read_bytes()).hexdigest()
     previous_cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     cached = previous_cache.get("evaluations", {}) if previous_cache.get("implementation_hash") == implementation_hash else {}
     new_cache = {}
     call_temp = destination / "model_calls.csv.tmp"
+    token_temp = destination / "token_attempts.csv.tmp"
     with tempfile.TemporaryDirectory(prefix=".report-index-", dir=destination) as temporary:
         index = JournalIndex(source, Path(temporary) / "journals.sqlite")
         try:
@@ -412,9 +462,11 @@ def generate_details(source, destination=None, *, rows=None, management=None):
                 if row.get("trace_id"):
                     index._submission(row["trace_id"], row["evaluation_id"])
             index.db.commit()
-            with call_temp.open("w", newline="", encoding="utf-8") as stream:
+            with call_temp.open("w", newline="", encoding="utf-8") as stream, token_temp.open("w", newline="", encoding="utf-8") as token_stream:
                 writer = csv.DictWriter(stream, fieldnames=CALL_COLUMNS, extrasaction="ignore")
                 writer.writeheader()
+                token_writer = csv.DictWriter(token_stream, fieldnames=ATTEMPT_COLUMNS, extrasaction="ignore")
+                token_writer.writeheader()
                 for row in rows:
                     question, conversation = question_lookup.get(row["qa_id"], (None, None))
                     name = _hash(row["evaluation_id"])
@@ -427,8 +479,10 @@ def generate_details(source, destination=None, *, rows=None, management=None):
                         detail = _detail(row, index, question, conversation, destination)
                         atomic(destination / json_path, detail)
                         _write_text(destination / page_path, _detail_html(detail, related[row["qa_id"]]))
-                        detail = {**{k: detail[k] for k in ("query_usage", "answer_producing_usage", "final_answer_usage", "answer_link_status", "usage_reconciliation", "reference_answer_display", "trace_archives")},
-                                  "model_calls": [{k: v for k, v in c.items() if k in CALL_COLUMNS} for c in detail["model_calls"]]}
+                        detail = {**{k: detail[k] for k in ("query_usage", "answer_producing_usage", "final_answer_usage", "answer_link_status", "usage_reconciliation", "reference_answer_display", "trace_archives", "database_frontier_tokens")},
+                                  "model_calls": [{**{k: v for k, v in c.items() if k in CALL_COLUMNS},
+                                                   "context_measurement": {k: v for k, v in (c.get("context_measurement") or {}).items() if k in ATTEMPT_COLUMNS}}
+                                                  for c in detail["model_calls"]]}
                     new_cache[row["evaluation_id"]] = {"signature": signature, "summary": detail,
                                                        "trace_archives": detail["trace_archives"]}
                     if detail["usage_reconciliation"] == "MISMATCH":
@@ -439,6 +493,18 @@ def generate_details(source, destination=None, *, rows=None, management=None):
                         missing_calls.append(row["evaluation_id"])
                     for call in detail["model_calls"]:
                         writer.writerow({k: "" if v is None else v for k, v in {**call, "detail_json": json_path}.items() if k in CALL_COLUMNS})
+                        if call["provider_role"] == "frontier":
+                            measured = call.get("context_measurement") or {}
+                            if manifest.get("report_schema_version", 1) >= 3 and (
+                                measured.get("submitted_context_tokens") is None
+                                or measured.get("submitted_retrieved_context_tokens") is None
+                                or measured.get("database_scope_status") != "READS_BEFORE_SUBMISSION"
+                            ):
+                                context_failures.append(call["attempt_id"])
+                            token_row = {**call, **(call.get("context_measurement") or {}), "detail_json": json_path}
+                            # request_sha256 follows the existing report hash contract.
+                            token_row["request_sha256"] = call.get("request_sha256")
+                            token_writer.writerow({k: "" if v is None else v for k, v in token_row.items() if k in ATTEMPT_COLUMNS})
                         totals["model_attempts"] += 1
                         totals["known_query_tokens"] += call["known_total_tokens"]
                         totals["unknown_usage_calls"] += int(call.get("input_tokens") is None or call.get("output_tokens") is None)
@@ -455,6 +521,10 @@ def generate_details(source, destination=None, *, rows=None, management=None):
                         answer["total_input_tokens"], answer["total_output_tokens"], answer["known_total_tokens"], final["known_total_tokens"] if final is not None else None,
                         detail["answer_link_status"], page_path, json_path], strict=True))
                     full_row = {**management_by_id[row["evaluation_id"]], **extra}
+                    measurement = detail["database_frontier_tokens"]
+                    full_row.update(dict(zip(TOKEN_COLUMNS, [measurement.get(k) for k in (
+                        "database_returned_tokens", "database_distinct_content_tokens", "submitted_context_tokens",
+                        "submitted_retrieved_context_tokens", "final_answer_context_tokens", "status")], strict=True)))
                     updated_management.append(full_row)
                     context = full_row["Retrieved Data / Frontier Context"]
                     compact_management.append({**full_row, "Retrieved Data / Frontier Context": compact_context(context, json_path)})
@@ -468,23 +538,26 @@ def generate_details(source, destination=None, *, rows=None, management=None):
         finally:
             index.close()
     call_temp.replace(destination / "model_calls.csv")
+    token_temp.replace(destination / "token_attempts.csv")
     atomic(cache_path, {"implementation_hash": implementation_hash, "evaluations": new_cache})
-    _write_csv(destination / "management.csv", updated_management, MANAGEMENT + EXTRA_COLUMNS)
-    _write_csv(destination / "management_compact.csv", compact_management, MANAGEMENT + EXTRA_COLUMNS)
+    _write_csv(destination / "management.csv", updated_management, MANAGEMENT + EXTRA_COLUMNS + TOKEN_COLUMNS)
+    _write_csv(destination / "management_compact.csv", compact_management, MANAGEMENT + EXTRA_COLUMNS + TOKEN_COLUMNS)
     _write_text(destination / "question_report.html", _index_html(records))
     report_manifest = {"report_schema_version": REPORT_SCHEMA_VERSION, "source_run": str(source),
+        "context_token_policy": TOKEN_POLICY,
         "dataset_sha256": manifest.get("dataset_sha256"), "source_config_hash": manifest.get("config_hash"),
         "evaluation_count": len(rows), "canonical_question_count": len(canonical), **totals,
         "usage_reconciliation": "MISMATCH" if mismatches else "MATCH",
         "mismatched_evaluations": mismatches, "uncaptured_requests": uncaptured,
         "missing_call_evaluations": missing_calls, "unknown_role_attempts": unknown_roles,
-        "unmapped_attempts": unmapped, "observed_execution_status": "UNAVAILABLE_HISTORICAL_FIELDS_ALLOWED" if manifest.get("report_schema_version", 1) < 2 else "CAPTURE_COMPLETE" if not any((uncaptured, unmapped, mismatches, missing_calls, unknown_roles)) else "INCOMPLETE",
+        "context_measurement_failures": context_failures,
+        "unmapped_attempts": unmapped, "observed_execution_status": "UNAVAILABLE_HISTORICAL_FIELDS_ALLOWED" if manifest.get("report_schema_version", 1) < 2 else "CAPTURE_COMPLETE" if not any((uncaptured, unmapped, mismatches, missing_calls, unknown_roles, context_failures)) else "INCOMPLETE",
         "reviewed_excluded_dataset": {"url": "https://huggingface.co/datasets/hqfang/memorybench", "reason": "Robotics spatial/action memory; no conversational QA protocol"}}
     atomic(destination / "report_manifest.json", report_manifest)
     dictionary = source / "data_dictionary.md"
     base_dictionary = dictionary.read_text() if dictionary.exists() else "# Data dictionary\n"
-    marker = "\n## Descriptive report schema v2\n"
-    base_dictionary = base_dictionary.split(marker)[0]
+    marker = "\n## Descriptive report schema v3\n"
+    base_dictionary = base_dictionary.split("\n## Descriptive report schema v")[0]
     _write_text(destination / "data_dictionary.md", base_dictionary + marker + "\n" +
         "Full requests, raw responses, store results and evidence are in the linked per-evaluation JSON and HTML. "
         "management_compact.csv bounds context previews; management.csv retains the original full context column. "
@@ -496,7 +569,13 @@ def generate_details(source, destination=None, *, rows=None, management=None):
         "Role inference for historical data uses observed method identity only, never model-name guesses. "
         "Requests absent from historical journals are NOT_CAPTURED. Reasoning and cache counts are subsets of input/output. "
         "Lifecycle ingestion/audit usage is separate and remains in the source run's accounting.json.\n\n" +
-        '\n'.join(f"- `{column}`" for column in EXTRA_COLUMNS + CALL_COLUMNS) + "\n")
+        "token_attempts.csv records one row per frontier SDK submission attempt, including retries and unknown billing. Transport failures do not establish provider receipt. "
+        "Local cl100k_base counts describe complete database text fields and final submitted SDK context; they do not allocate provider billing. "
+        "Database counts sum TEXT_FIELDS from token_accounting.py before preview limits, excluding vectors and transport fields. "
+        "Distinct counts deduplicate text by store within each trace; repeated read counts remain separate. "
+        "Retrieved context counts cover recognized native source sections/evidence envelopes. Source text matches are lower bounds, not semantic attribution. "
+        "Unrecognized formats and missing historical request/order evidence remain unavailable. Section token counts are non-additive; provider usage is the whole-request authority.\n\n" +
+        '\n'.join(f"- `{column}`" for column in EXTRA_COLUMNS + CALL_COLUMNS + TOKEN_COLUMNS + ATTEMPT_COLUMNS) + "\n")
     return report_manifest
 
 

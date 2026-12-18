@@ -20,7 +20,7 @@ gating:
 
 core_model:
   provider: "openai_responses"
-  model_path: "muse-spark-1.3-contributor"
+  model_path: "hy4-flash"
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
   temperature: 1.0
@@ -30,7 +30,7 @@ core_model:
 
 frontier_llm:
   provider: "openai_responses"
-  model_path: "muse-spark-1.3-contributor"
+  model_path: "hy4-flash"
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
   temperature: 1.0

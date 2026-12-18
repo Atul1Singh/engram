@@ -32,7 +32,7 @@ def overview_generation_policy(cfg: ConsolidationConfig, model_cfg: CoreModelCon
     """Change artifact identity when generation semantics or budgets change."""
     model_cfg = model_cfg or CoreModelConfig()
     contract = {
-        "generator": "canonical-overview-v3-policy-1",
+        "generator": "canonical-overview-v3-partitioned-policy-2",
         "prompt_digest": prompts.source_digest("canonical_overview"),
         "model": {name: getattr(model_cfg, name) for name in
                   ("provider", "model_path", "api_base", "temperature", "reasoning_effort")},
@@ -74,17 +74,20 @@ def consolidate_overview(
         parent = pending.pop(0)
         # Bound database fanout as well as prompt construction. Deleted or
         # historical hierarchy children cannot block a current overview.
-        for child in repository.get_children(parent.id, tenant_id=tenant_id,
-                active_only=True, limit=cfg.overview_max_children + 1):
-            if child.id in seen:
-                continue
-            if len(children) >= cfg.overview_max_children:
-                raise OverviewInputBudgetError(
-                    "overview scope exceeds configured source budget; partition the scope"
-                )
-            seen.add(child.id)
-            children.append(child)
-            pending.append(child)
+        offset = 0
+        while True:
+            page = repository.get_children(parent.id, tenant_id=tenant_id,
+                active_only=True, limit=cfg.overview_max_children,
+                **({"offset": offset} if offset else {}))
+            for child in page:
+                if child.id in seen:
+                    continue
+                seen.add(child.id)
+                children.append(child)
+                pending.append(child)
+            if len(page) < cfg.overview_max_children:
+                break
+            offset += len(page)
     dependencies: list[dict[str, Any]] = []
     child_abstracts: list[dict[str, str]] = []
     child_relations: list[dict[str, Any]] = []
@@ -135,28 +138,78 @@ def consolidate_overview(
             }
             for claim in snapshot.claims
         )
+    # The selector receives canonical facts and their qualifiers. Repeating full
+    # original evidence for every fact wastes the budget; evidence remains in PG
+    # and in the input fingerprint, and selected IDs are canonically verified.
+    prompt_relations = [{**claim, "evidence": [str(e["id"]) for e in claim["evidence"]]}
+                        for claim in child_relations] if cfg.quality_mode == "enforce" else child_relations
     prompt = prompts.render(
         "canonical_overview",
         directory_uri=node.canonical_uri,
         children_abstracts=child_abstracts,
-        children_relations=child_relations,
+        children_relations=prompt_relations,
         overview_max_tokens=cfg.overview_max_tokens,
         quality_mode=cfg.quality_mode,
     )
     from engram import tokens
 
+    batches = [(child_abstracts, prompt_relations)]
+    oversized_claims = []
     if tokens.count_tokens(prompt) > cfg.overview_input_tokens:
-        raise OverviewInputBudgetError(
-            "overview input exceeds configured token budget; partition the scope"
-        )
-    with model_request_session(str(node.id)):
-        result = core.complete(
-            system_prompt=prompt,
-            user_prompt=("Select canonical claim IDs; leave overview empty. The server renders the claims."
-                         if cfg.quality_mode == "enforce" else "Return the canonical overview text."),
-            output_schema=_OVERVIEW_OUTPUT_SCHEMA,
-            **({"max_tokens": cfg.overview_max_tokens} if cfg.quality_mode == "enforce" else {}),
-        )
+        if cfg.quality_mode != "enforce":
+            raise OverviewInputBudgetError("overview input exceeds configured token budget; use strict partitioned consolidation")
+        # Each model request sees a complete bounded partition. Full canonical
+        # input and revision dependencies remain available for publication checks.
+        batches, abstracts, relations = [], [], []
+        def render_partition(a, r):
+            return prompts.render("canonical_overview", directory_uri=node.canonical_uri,
+                children_abstracts=a, children_relations=r,
+                overview_max_tokens=cfg.overview_max_tokens, quality_mode=cfg.quality_mode)
+        for kind, value in [("abstract", a) for a in child_abstracts] + [("claim", c) for c in prompt_relations]:
+            a = [*abstracts, value] if kind == "abstract" else abstracts
+            r = [*relations, value] if kind == "claim" else relations
+            if tokens.count_tokens(render_partition(a, r)) > cfg.overview_input_tokens:
+                if abstracts or relations:
+                    batches.append((abstracts, relations))
+                abstracts, relations = [], []
+                a, r = ([value], []) if kind == "abstract" else ([], [value])
+                if tokens.count_tokens(render_partition(a, r)) > cfg.overview_input_tokens:
+                    if kind == "claim":
+                        oversized_claims.append(value["claim_id"])
+                    continue
+            abstracts, relations = a, r
+        if abstracts or relations:
+            batches.append((abstracts, relations))
+    outputs = []
+    for abstracts, relations in batches:
+        partition = prompts.render("canonical_overview", directory_uri=node.canonical_uri,
+            children_abstracts=abstracts, children_relations=relations,
+            overview_max_tokens=cfg.overview_max_tokens, quality_mode=cfg.quality_mode)
+        if tokens.count_tokens(partition) > cfg.overview_input_tokens:
+            raise OverviewInputBudgetError("overview prompt overhead exceeds configured input budget")
+        if cfg.quality_mode == "enforce" and not relations:
+            continue
+        with model_request_session(str(node.id)):
+            result = core.complete(system_prompt=partition,
+                user_prompt=("Select canonical claim IDs; leave overview empty. The server renders the claims."
+                    if cfg.quality_mode == "enforce" else "Return the canonical overview text."),
+                output_schema=_OVERVIEW_OUTPUT_SCHEMA,
+                **({"max_tokens": cfg.overview_max_tokens} if cfg.quality_mode == "enforce" else {}))
+        if cfg.quality_mode == "enforce":
+            ids = result.output.get("claim_ids", []) if isinstance(result.output, dict) else []
+            allowed = {claim["claim_id"] for claim in relations}
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or not set(ids) <= allowed:
+                raise ValueError("overview must cite only supplied canonical claims")
+        outputs.append(result)
+    if not outputs:
+        from types import SimpleNamespace
+        result = SimpleNamespace(output={"overview": "", "claim_ids": []}, raw_text="")
+    else:
+        result = outputs[-1]
+    if cfg.quality_mode == "enforce":
+        from types import SimpleNamespace
+        result = SimpleNamespace(output={"overview": "", "claim_ids": list(dict.fromkeys(
+            identity for output in outputs for identity in output.output.get("claim_ids", [])))}, raw_text="")
     if isinstance(result.output, dict):
         text = str(result.output.get("overview") or result.output.get("summary") or "")
     elif isinstance(result.output, str):
@@ -169,7 +222,7 @@ def consolidate_overview(
     cited = result.output.get("claim_ids", []) if isinstance(result.output, dict) else []
     if not isinstance(cited, list) or not all(isinstance(value, str) for value in cited):
         raise ValueError("overview claim citations must be a list of IDs")
-    if not set(cited) <= supported or (supported and not cited):
+    if not set(cited) <= supported or (supported - set(oversized_claims) and not cited):
         raise ValueError("overview must cite only supplied canonical claims")
     cited = list(dict.fromkeys(cited))
     omitted = sorted(supported - set(cited))
@@ -219,6 +272,8 @@ def consolidate_overview(
             "input_claim_ids": sorted(supported),
             "omitted_claim_ids": omitted,
             "coverage": "PARTIAL" if omitted else "ALL_INPUT_CLAIMS",
+            "input_partitions": len(batches),
+            "oversized_omitted_claim_ids": oversized_claims,
             "source_event_ids": sorted({claim["source_event_id"] for claim in child_relations
                                         if claim["claim_id"] in cited and claim["source_event_id"]}),
         },

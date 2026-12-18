@@ -59,6 +59,7 @@ class Conversation:
     id: str
     turns: tuple[Turn, ...]
     questions: tuple[Question, ...]
+    participants: tuple[str, ...] = ()
 
     @property
     def sessions(self):
@@ -136,15 +137,16 @@ def load(path=DEFAULT_DATA, *, verify_hash=True):
                 status = "NO_GOLD_EVIDENCE"
             answer = None if qa.get("answer") is None else str(qa["answer"])
             questions.append(Question(identity, index, qa["question"], answer, category, raw_evidence, evidence, tuple(sorted({known[e] for e in evidence if e in known})), status, notes))
-        result.append(Conversation(identity, tuple(turns), tuple(questions)))
+        participants = tuple(source[key] for key in ("speaker_a", "speaker_b") if source.get(key))
+        result.append(Conversation(identity, tuple(turns), tuple(questions), participants))
     return result
 
 
 def select(conversations, profile, seed=42):
     if profile == "full":
         return {q.qa_id for c in conversations for q in c.questions}
-    names = {"conv-26"} if profile == "pilot" else {"conv-26", "conv-30"}
-    per_category = 5 if profile == "pilot" else 10
+    names = {"conv-26"} if profile in {"focused", "pilot"} else {"conv-26", "conv-30"}
+    per_category = {"focused": 1, "pilot": 5, "validation": 10}[profile]
     rng, selected = random.Random(seed), set()
     for category in CATEGORIES:
         pool = [q for c in conversations if c.id in names for q in c.questions if q.category == category]
@@ -155,13 +157,15 @@ def select(conversations, profile, seed=42):
     return selected
 
 
-def evaluations(conversation, selected):
+def evaluations(conversation, selected, *, profile=None):
     result = []
     final = conversation.sessions[-1]
     for q in conversation.questions:
         if q.qa_id not in selected:
             continue
         result.append(Evaluation(q, "CANONICAL", final, "completed", "UNDETERMINED"))
+        if profile == "focused":
+            continue
         for method in METHODS:
             result.append(Evaluation(q, "SEARCH_COMPARISON", final, "completed", "UNDETERMINED", method))
         if not q.positive:

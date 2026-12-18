@@ -207,7 +207,7 @@ def evidence_identity(item: EvidenceItem) -> str:
     ).hexdigest()
 
 
-def pack_items(items: list[EvidenceItem], query: str, budget: int, *, requirements=(), supported=None):
+def pack_items(items: list[EvidenceItem], query: str, budget: int, *, requirements=(), supported=None, preferred_ids=()):
     """Prefer complementary bindings; keep whole paths within serialized budget.
 
     Ranking is only discovery prioritization. It never establishes support.
@@ -303,6 +303,7 @@ def pack_items(items: list[EvidenceItem], query: str, budget: int, *, requiremen
                 -len(matches(item) - covered),
                 -bool(supported.get(evidence_identity(item))),
                 source_priority(item),
+                item.id not in preferred_ids,
                 -sum(w in set(re.findall(r"\w+", item.text.casefold())) for w in words),
             )
         )
@@ -569,7 +570,7 @@ class SufficiencyController:
         )
         return reports
 
-    def assess(self, items, stage) -> SufficiencyDecision:
+    def assess(self, items, stage, *, preferred_ids=()) -> SufficiencyDecision:
         payload = {
             "question": self.plan.query,
             "requirements": [r.model_dump() for r in self.requirements],
@@ -590,6 +591,7 @@ class SufficiencyController:
         packing_key = hashlib.sha256(json.dumps({
             "budget": budget, "question": self.plan.query, "requirements": payload["requirements"],
             "items": list(dict.fromkeys(item.model_dump_json() for item in eligible)),
+            **({"preferred_ids": sorted(preferred_ids)} if preferred_ids else {}),
         }, sort_keys=True).encode()).hexdigest()
         # Learning a priority must not reorder an unchanged input solely because
         # the cascade entered another stage and provoke another model call.
@@ -597,6 +599,7 @@ class SufficiencyController:
             self.packing_cache[packing_key] = pack_items(
                 eligible, self.plan.query, budget, requirements=self.requirements,
                 supported=self.supported_items,
+                **({"preferred_ids": preferred_ids} if preferred_ids else {}),
             )
         self.items, omitted = self.packing_cache[packing_key]
         self.md.evidence_diagnostics.extend({**row, "stage": stage} for row in omitted)
@@ -714,7 +717,7 @@ class SufficiencyController:
         self.md.packed_evidence_ids = [item.id for item in self.items]
         return decision
 
-    def answer(self, decision, *, terminal=False):
+    def answer(self, decision, *, terminal=False, preserve_reported_period=False):
         if decision.state not in {"ANSWERABLE", "PARTIALLY_ANSWERABLE"}:
             return None
         if decision.state != "ANSWERABLE" and not terminal:
@@ -748,6 +751,12 @@ class SufficiencyController:
             "Include source dates, names and explanation only when requested or needed for accuracy. "
             "Return NEED_MORE if the supported scope cannot be answered."
         )
+        if preserve_reported_period:
+            system += (
+                " Give only the reported time or period. Keep a relative period in its original unit "
+                "and anchor it to the source date, without adding a calculated calendar date. "
+                "Omit the subject and action when the question already identifies them."
+            )
         context = render_items(self.items)
         scope = {
             "state": decision.state,

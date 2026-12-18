@@ -1,8 +1,8 @@
 """Native dependency adapters. All measurement changes stay in this package."""
 from __future__ import annotations
 
-import json
 import functools
+import json
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -11,9 +11,8 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
-from . import snapshot
-from .ledger import append, safe, digest, read
-from .observer import CURRENT, Trace, capture, error_info, tokens
+from .ledger import append, digest, read, safe
+from .observer import CURRENT, Trace, capture, error_info
 
 
 class Observed:
@@ -44,9 +43,9 @@ class Observed:
 @contextmanager
 def readonly_context(state, tenant_id):
     from engram.deps import make_orchestrator_context
-    from engram.storage.postgres import _Connection
     from engram.storage.control_plane import ControlPlaneQueries
     from engram.storage.memory_repository import MemoryRepository, _BoundTransactionStore
+    from engram.storage.postgres import _Connection
 
     class ReadStore(ControlPlaneQueries):
         def __init__(self, conn):
@@ -78,11 +77,13 @@ def readonly_context(state, tenant_id):
 
 
 def session_id(conversation_id, session):
-    return f"locomo-{conversation_id}-s{session:03d}"
+    prefix = "longmemeval" if conversation_id.startswith("lme-") else "locomo"
+    return f"{prefix}-{conversation_id}-s{session:03d}"
 
 
 def tenant_id(conversation_id):
-    return f"locomo-{conversation_id}"
+    prefix = "longmemeval" if conversation_id.startswith("lme-") else "locomo"
+    return f"{prefix}-{conversation_id}"
 
 
 def use_tenant(state, conversation_id):
@@ -100,10 +101,22 @@ def manager_for(state):
     return make_session_manager(state)
 
 
-def ingest_session(state, conversation, session, directory, progress):
-    from engram.session.manager import SessionState, Turn, compact_session
-    from engram.api.schemas import IngestRequest, TurnPair, TurnContent
+def participant_bindings(conversation):
+    from engram.api.schemas import EntityBinding
+    from engram.storage.memory_repository import normalize_alias
+
+    names = [normalize_alias(name.replace("_", " ")) for name in conversation.participants]
+    return [
+        EntityBinding(name=name, identity_key=f"locomo:{conversation.id}:participant:{index}")
+        for index, name in enumerate(conversation.participants)
+        if names[index] and names.count(names[index]) == 1
+    ]
+
+
+def ingest_session(state, conversation, session, directory, progress, *, bind_participants=False):
     from engram.api.app import ingest
+    from engram.api.schemas import IngestRequest, TurnContent, TurnPair
+    from engram.session.manager import SessionState, Turn, compact_session
     tid = use_tenant(state, conversation.id)
     manager = manager_for(state)
     sid = session_id(conversation.id, session)
@@ -114,7 +127,10 @@ def ingest_session(state, conversation, session, directory, progress):
     persisted_through=max(existing,default=-1)
     path = Path(directory)/"provenance.jsonl"
     accepted_index={r["dia_id"]:r for r in read(path) if r["conversation_id"]==conversation.id}
+    bindings = participant_bindings(conversation) if bind_participants else []
     for turn in turns:
+        from .preflight import check_provider_access
+        check_provider_access(directory)
         idx = turn.index * 2
         trace = Trace(f"ingest:{conversation.id}:{turn.dia_id}", component="ingestion")
         with capture(trace):
@@ -122,7 +138,18 @@ def ingest_session(state, conversation, session, directory, progress):
             # dialogue, and the gate receives native compaction when present.
             # Build it before accepting, without prematurely persisting a turn.
             request_state = replace(current, turns=[*current.turns, Turn("user",turn.content,turn.timestamp,idx)] if idx not in existing else [t for t in current.turns if t.turn_idx <= idx])
-            req = IngestRequest(session_id=sid, source="locomo", session_context=request_state.render(max_turns=10),session_summary=current.compacted, turn_pair=TurnPair(user=TurnContent(content=turn.content, timestamp=turn.timestamp, turn_idx=idx), assistant=TurnContent(content="", timestamp=turn.timestamp, turn_idx=idx+1)))
+            req = IngestRequest(
+                idempotency_key=f"locomo:{conversation.id}:{turn.dia_id}",
+                session_id=sid,
+                source="locomo",
+                session_context=request_state.render(max_turns=10),
+                session_summary=current.compacted,
+                entity_bindings=bindings,
+                turn_pair=TurnPair(
+                    user=TurnContent(content=turn.content, timestamp=turn.timestamp, turn_idx=idx),
+                    assistant=TurnContent(content="", timestamp=turn.timestamp, turn_idx=idx + 1),
+                ),
+            )
             start = time.perf_counter()
             recorded=accepted_index.get(turn.dia_id)
             event=state.control_plane.get_event(recorded["event_id"],tenant_id=tid) if recorded else None
@@ -132,6 +159,8 @@ def ingest_session(state, conversation, session, directory, progress):
                     payload=json.loads(payload)
                 if recorded["content_sha256"]!=digest(turn.content) or event["session_id"]!=sid or payload["turn_pair"]["user"]["content"]!=turn.content:
                     raise RuntimeError("Accepted ingestion record does not match original dialogue")
+                if payload.get("entity_bindings", []) != [b.model_dump(mode="json") for b in bindings]:
+                    raise RuntimeError("Accepted ingestion record uses different participant bindings")
                 accepted={"event_id":recorded["event_id"],"resumed":True}
             else:
                 accepted = json.loads(ingest(req).body)
@@ -185,7 +214,7 @@ def pending_provider_recovery(conn, tid):
     ).fetchall()]
 
 
-def readiness_dispatches(conn, tid, awaiting_recovery=()):
+def readiness_dispatches(conn, tid, awaiting_recovery=(), superseded_event_ids=()):
     """A recovered workflow supersedes its failed generation, not its history.
 
     Projection failures remain blocking: a newer publication must not hide a
@@ -196,19 +225,20 @@ def readiness_dispatches(conn, tid, awaiting_recovery=()):
         "CASE WHEN workflow_type='INGEST' AND aggregate_id=ANY(%s) AND status IN ('DEAD','FAILED') "
         "THEN 'RECOVERY_WAITING' ELSE status END AS status "
         "FROM workflow_dispatches WHERE tenant_id=%s AND workflow_type<>'PROJECTION' "
+        "AND NOT (workflow_type='INGEST' AND aggregate_id=ANY(%s)) "
         "ORDER BY workflow_type,aggregate_id,generation DESC), "
         "relevant AS (SELECT status FROM latest UNION ALL SELECT status FROM workflow_dispatches "
         "WHERE tenant_id=%s AND workflow_type='PROJECTION') "
-        "SELECT status,count(*) AS n FROM relevant GROUP BY status", (list(awaiting_recovery),tid,tid)
+        "SELECT status,count(*) AS n FROM relevant GROUP BY status", (list(awaiting_recovery),tid,list(superseded_event_ids),tid)
     ).fetchall()
 
 
-def readiness(state, tid):
+def readiness(state, tid, *, superseded_event_ids=()):
     with psycopg.connect(state.cfg.event_ledger.dsn, row_factory=dict_row) as conn:
-        events = conn.execute("SELECT status,count(*) AS n FROM events WHERE tenant_id=%s GROUP BY status", (tid,)).fetchall()
+        events = conn.execute("SELECT status,count(*) AS n FROM events WHERE tenant_id=%s AND NOT(event_id=ANY(%s)) GROUP BY status", (tid,list(superseded_event_ids))).fetchall()
         history = conn.execute("SELECT status,count(*) AS n FROM workflow_dispatches WHERE tenant_id=%s GROUP BY status", (tid,)).fetchall()
         awaiting_recovery = pending_provider_recovery(conn, tid) if state.cfg.canonical_memory.recover_transient_failures else []
-        dispatch = readiness_dispatches(conn, tid, awaiting_recovery)
+        dispatch = readiness_dispatches(conn, tid, awaiting_recovery, superseded_event_ids)
         tasks = conn.execute("SELECT status,count(*) AS n FROM consolidation_tasks WHERE tenant_id=%s GROUP BY status", (tid,)).fetchall()
         nodes = conn.execute("SELECT id::text,revision FROM memory_nodes WHERE tenant_id=%s AND status NOT IN ('DELETED','TOMBSTONED')", (tid,)).fetchall()
         specs = conn.execute("SELECT payload,aggregate_revision FROM workflow_dispatches WHERE tenant_id=%s AND workflow_type='PROJECTION'",(tid,)).fetchall()
@@ -230,6 +260,7 @@ def readiness(state, tid):
     result = {"events": {r["status"]: r["n"] for r in events}, "dispatches": {r["status"]: r["n"] for r in dispatch}, "historical_dispatches": {r["status"]: r["n"] for r in history}, "tasks": {r["status"]: r["n"] for r in tasks}, "indexes": indexes, "projection_mismatches": mismatched,"canonical_projection_lag":lag}
     result["ready"] = all(r["status"] in {"COMPLETE", "GATED_SKIP"} for r in events) and all(r["status"] == "COMPLETE" for r in dispatch) and all(r["status"] in {"COMPLETE", "COMPLETED"} for r in tasks) and not mismatched and all(r["state"] == "ONLINE" for r in indexes)
     result["pending_provider_recovery"] = awaiting_recovery
+    result["superseded_ingest_event_ids"] = list(superseded_event_ids)
     permanent_events = any(r["status"] == "DEAD" or (r["status"] == "FAILED" and r["n"] > len(awaiting_recovery)) for r in events)
     result["fatal"] = permanent_events or any(r["status"] in {"FAILED", "DEAD"} for r in [*dispatch, *tasks])
     if state.cfg.retrieval.quality_mode == "enforce" or state.cfg.canonical_memory.evidence_mode == "enforce":
@@ -353,9 +384,9 @@ class Provenance:
 
 def compare(ctx, plan, method, tid, sid):
     """Discovery ablations share native hydration, verification and packing."""
-    from engram.retrieval.tools import MemoryTools
-    from engram.retrieval.orchestrator import _hybrid_retrieve
     from engram.retrieval.context import ContextBuilder
+    from engram.retrieval.orchestrator import _hybrid_retrieve
+    from engram.retrieval.tools import MemoryTools
     # Disable one discovery capability at the dependency boundary, preserving
     # native eligible fusion and ranking; no broad repository fallback.
     class Channel:
@@ -393,7 +424,11 @@ def compare(ctx, plan, method, tid, sid):
                 seen.add(key)
     if ctx.cfg.retrieval.quality_mode == "enforce":
         from engram.retrieval.orchestrator import RetrievalMetadata
-        from engram.retrieval.sufficiency import SufficiencyController, canonical_items, POLICY_VERSION
+        from engram.retrieval.sufficiency import (
+            POLICY_VERSION,
+            SufficiencyController,
+            canonical_items,
+        )
         controller = SufficiencyController(ctx, RetrievalMetadata(), plan, tid)
         # Comparisons remain retrieval-only: use the native packing budget,
         # eligibility and requirement priorities, without a semantic call.

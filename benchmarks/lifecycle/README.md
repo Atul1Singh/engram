@@ -1,5 +1,40 @@
 # Engram LoCoMo lifecycle benchmark
 
+## Temporal and database-to-frontier token tracking
+
+Build and stage status is recorded in `execution_status.json` at the run root; each phase has its own `progress.json`. The execution checklist is tracked in [the benchmark plan](../../docs/LOCOMO_TEMPORAL_BENCHMARK_PLAN.md).
+New runs require strict canonical ingestion through the real Temporal dispatcher
+and workers. Workflow history is bound to the database's exact workflow/run ID;
+missing or mismatched run identities block readiness. Requests use stable dialogue
+idempotency keys. Extraction counts follow each event's pinned processing plan,
+and ingestion reports include accepted/rejected/deferred claim-review counts.
+
+`management.csv` and its compact export include database-returned content tokens,
+distinct content tokens, submitted frontier context tokens, submitted retrieved
+context tokens and final-answer context tokens. `token_attempts.csv` has one row
+per frontier SDK submission, including retries and failed requests. Per-question
+HTML/JSON links exact requests, source reads, source-match spans and count status.
+
+All content counts use the pinned local `cl100k_base` tokenizer and are labelled
+local counts, not provider billing. Complete source text fields are measured
+before report preview limits; vectors/transport fields are excluded. Repeated
+reads and repeated submissions count repeatedly. Distinct text is deduplicated
+within each store and trace. Submitted counts are extracted from the final SDK
+request after formatting/truncation. Recognized native source sections and
+evidence envelopes provide retrieved-context counts; exact source-text matches
+are conservative delivery lower bounds, not semantic attribution. Section counts
+are non-additive. Provider-returned input/output usage remains authoritative for
+the whole request. Unrecognized formats, missing requests and unknown billing
+remain unavailable. New schema-v3 runs cannot publish missing context measurements.
+
+Use a fresh image tag and run directory, for example:
+
+```bash
+.venv/bin/python -m benchmarks.lifecycle --build --profile pilot-then-full \
+  --config config.prod.yaml --image-tag 20261023-temporal-tokens-v1 \
+  --run-dir benchmarks/results/lifecycle/20261023-temporal-tokens-v1
+```
+
 ## Descriptive question reports
 
 `question_report.html` is an offline searchable question index. Each question
@@ -68,7 +103,7 @@ Each actual SDK attempt is journalled before parsing. Successful responses use r
 
 Headline accuracy uses the unchanged official scorer at [upstream revision 3eb6f2c](https://github.com/snap-research/locomo/blob/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/task_eval/evaluation.py), vendored with attribution and its CC BY-NC 4.0 license. Native abstention wording is not rewritten to improve scores. ROUGE-L, pinned-snapshot RoBERTa-large BERTScore and composite `.4*ROUGE-L + .6*clipped BERTScore` are secondary diagnostics. Adversarial secondary similarities are unavailable. Separate model judgments compare original gold dialogue to sourced canonical artifacts, validate exact cited quotes, and do not affect retrieval or official scores.
 
-`management.csv` has one canonical row per selected question: expected/actual answers, official score, evidence coverage, semantic preservation, terminal stage, total query tokens, seconds and status. Technical CSVs add token phases, retries, models, routes, IDs and phase timings. Ingestion counts use the actual canonical `extract-v1` and `typed-v1` artifacts; absent extraction measurements remain unavailable. Post-packing evidence maps the exact observed model-context suffix. Partly truncated dialogue blocks remain incomplete, and earlier failed sufficiency calls are excluded from final supplied-context metrics. Unknown scalars are empty cells with status fields; arrays/maps are JSON strings. All expected questions, including failures and unexecuted blocks, remain visible. Exact evidence recall requires exact event/claim/version lineage; summaries with only session provenance produce labelled lower bounds. Actual model claim attribution and scanned graph node counts are unavailable.
+`management.csv` has one canonical row per selected question: expected/actual answers, official score, evidence coverage, semantic preservation, terminal stage, total query tokens, seconds and status. Technical CSVs add token phases, retries, models, routes, IDs and phase timings. Ingestion counts follow pinned processing-plan artifact keys, with legacy `extract-v1`/`typed-v1` support for historical runs; absent measurements remain unavailable. Verified checkpoint measurements survive later native artifact retention. Post-packing evidence maps the exact observed model-context suffix. Partly truncated dialogue blocks remain incomplete, and earlier failed sufficiency calls are excluded from final supplied-context metrics. Unknown scalars are empty cells with status fields; arrays/maps are JSON strings. All expected questions, including failures and unexecuted blocks, remain visible. Exact evidence recall requires exact event/claim/version lineage; summaries with only session provenance produce labelled lower bounds. Actual model claim attribution and scanned graph node counts are unavailable.
 
 The `Retrieved Data / Frontier Context` management column is JSON. Its `postgresql`, `neo4j`, and `redis` lists show source-labelled operations with readable returned text, IDs, and ranking values. Repeated calls to the same operation at one stage are grouped with `read_count` and `distinct_result_count`; lists show their total and up to ten preview items, with omitted items available in `trace_archive`. `frontier_calls[].context` is the exact text passed to each frontier answer call, including earlier answerability calls; `submitted` indicates whether an SDK attempt was observed. A database candidate may be filtered before the model sees it. Empty lists mean no read or model call occurred; failed reads have an error and unknown returned count. `trace_archive` links the lossless raw store results for that question.
 

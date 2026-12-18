@@ -6,6 +6,38 @@ import re
 from datetime import datetime
 
 
+def bind_source_references(extraction, sources):
+    """Expand server-issued message references before strict span validation.
+
+    A reference names the complete original message, never a guessed occurrence
+    or a model-rewritten quotation. Claim entailment is checked separately.
+    """
+    output = dict(extraction)
+    triplets = []
+    for raw in extraction.get("triplets", []):
+        triplet = dict(raw)
+        span = dict(triplet.get("source_span") or {})
+        reference = span.get("source_ref")
+        if reference is not None:
+            if not isinstance(reference, str) or reference not in sources or not sources[reference].get("content", "").strip():
+                raise ValueError("extraction references an unknown or empty original message")
+            span = {"role": reference, "quote": sources[reference]["content"], "start": 0}
+            triplet["source_reference"] = reference
+        elif span.get("role") in sources and isinstance(span.get("quote"), str):
+            original = sources[span["role"]].get("content", "")
+            quote = span["quote"]
+            matches = [m.start() for m in re.finditer(re.escape(quote), original)] if quote else []
+            if len(matches) > 1 and span.get("start") not in matches:
+                # Preserve the whole known source rather than choosing which
+                # occurrence the model intended. The exact validator stays strict.
+                span = {"role": span["role"], "quote": original, "start": 0}
+                triplet["source_reference"] = span["role"]
+        triplet["source_span"] = span
+        triplets.append(triplet)
+    output["triplets"] = triplets
+    return validate_extraction(output, sources)
+
+
 def source_context(payload):
     pair = payload.get("turn_pair") or payload.get("turn_group") or payload
     return {

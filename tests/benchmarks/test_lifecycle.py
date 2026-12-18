@@ -43,6 +43,31 @@ def test_deterministic_selection(data,profile,n):
     assert dataset.select(data,profile)==dataset.select(data,profile,42)
 
 
+def test_focused_profile_covers_every_category_with_native_answers(data):
+    selected = dataset.select(data, "focused")
+    assert selected <= dataset.select(data, "pilot")
+    records = [record for conv in data for record in dataset.evaluations(conv, selected, profile="focused")]
+    assert len(records) == len(dataset.CATEGORIES)
+    assert {record.question.category for record in records} == set(dataset.CATEGORIES)
+    assert {record.track for record in records} == {"CANONICAL"}
+
+
+def test_participant_bindings_use_only_distinct_transcript_identities():
+    from benchmarks.lifecycle.adapter import participant_bindings
+
+    first = dataset.Conversation("a", (), (), ("Ann Ng", "Sam"))
+    second = dataset.Conversation("b", (), (), ("Ann Ng", "Sam"))
+    ambiguous = dataset.Conversation("c", (), (), ("Ann Ng", "ANN_NG"))
+    assert [item.name for item in participant_bindings(first)] == ["Ann Ng", "Sam"]
+    assert [item.identity_key for item in participant_bindings(first)] == [
+        "locomo:a:participant:0", "locomo:a:participant:1",
+    ]
+    assert {item.identity_key for item in participant_bindings(first)}.isdisjoint(
+        item.identity_key for item in participant_bindings(second)
+    )
+    assert participant_bindings(ambiguous) == []
+
+
 def test_dates_captions_no_annotation_leak(data):
     first=data[0].turns[0]
     assert first.timestamp.endswith("+00:00")
@@ -335,6 +360,8 @@ def test_ingestion_passes_native_session_tail_without_qa(data,tmp_path,monkeypat
     progress=SimpleNamespace(state={},update=lambda **kwargs:None)
     adapter.ingest_session(state,source,source.sessions[0],tmp_path,progress)
     assert len(requests)==2
+    assert len({r.idempotency_key for r in requests}) == 2
+    assert requests[0].idempotency_key == f"locomo:{source.id}:{source.turns[0].dia_id}"
     assert requests[0].session_context=="USER: "+source.turns[0].content
     assert source.turns[0].content in requests[1].session_context
     assert source.turns[1].content in requests[1].session_context

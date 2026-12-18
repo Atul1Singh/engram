@@ -664,6 +664,23 @@ class PostgresStore(ControlPlaneQueries):
             self._enqueue_dispatch_in_tx(conn, "CONSOLIDATION", task_id, tenant_id)
             return task_id
 
+    def retry_consolidation_task(self, task_id: str, *, tenant_id: str) -> bool:
+        """Explicitly retry a failed task while preserving workflow generations."""
+        with self.transaction() as conn:
+            task = conn.execute("SELECT * FROM consolidation_tasks WHERE task_id=? AND tenant_id=? AND status='FAILED' FOR UPDATE",
+                                (task_id, tenant_id)).fetchone()
+            if task is None:
+                return False
+            dispatch = conn.execute("SELECT status FROM workflow_dispatches WHERE tenant_id=? AND workflow_type='CONSOLIDATION' AND aggregate_id=? ORDER BY generation DESC LIMIT 1 FOR UPDATE",
+                                    (tenant_id, task_id)).fetchone()
+            if dispatch and dispatch["status"] in {"PENDING", "DISPATCHING", "STARTED"}:
+                return False
+            conn.execute("UPDATE consolidation_tasks SET status='PENDING', error_message=NULL, completed_at=NULL, requested_generation=requested_generation+1 WHERE task_id=? AND tenant_id=?",
+                         (task_id, tenant_id))
+            generation = self._next_dispatch_generation_in_tx(conn, "CONSOLIDATION", task_id)
+            self._enqueue_dispatch_in_tx(conn, "CONSOLIDATION", task_id, tenant_id, generation=generation)
+            return True
+
     def finish_consolidation_task(self, task_id: str, processed_generation: int) -> str | None:
         """Complete a generation and durably hand off changes arriving during its run."""
         with self.transaction() as conn:

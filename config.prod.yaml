@@ -6,9 +6,9 @@ api:
   admin_key: ${ENGRAM_ADMIN_KEY}
 
 core_model:
-  # Muse Spark via OpenCode Go's OpenAI-compatible Responses API.
+  # Hy4 Flash via OpenCode Go's OpenAI-compatible Responses API.
   provider: "openai_responses"
-  model_path: "muse-spark-1.3-contributor"
+  model_path: "hy4-flash"
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
   # This provider accepts temperature=1 only.
@@ -19,7 +19,7 @@ core_model:
 
 frontier_llm:
   provider: "openai_responses"
-  model_path: "muse-spark-1.3-contributor"
+  model_path: "hy4-flash"
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
   temperature: 1

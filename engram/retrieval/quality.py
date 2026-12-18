@@ -153,6 +153,27 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
                         "conflicting-canonical-evidence",
                     )
         except AmbiguousEntityReferenceError as error:
+            if (
+                level == "L3_FACTS" and not md.degraded_sources
+                and controller.assessments < ctx.cfg.retrieval.sufficiency_max_assessments
+                and controller.generations < 2
+            ):
+                try:
+                    check_deadline()
+                    turns = tools.unique_acquisition_turn(query, error.alias, error.candidate_ids)
+                except (AttributeError, TypeError, KeyError, AssertionError):
+                    raise
+                except Exception:
+                    turns = []
+                if turns:
+                    checked = controller.assess([*turns, *controller.items], level)
+                    required_sources = {turns[0].id, turns[-1].id}
+                    assessment_sources = {c.evidence_id for r in checked.requirements for c in r.citations}
+                    if checked.state == "ANSWERABLE" and required_sources <= assessment_sources:
+                        answer = controller.answer(checked, preserve_reported_period=True)
+                        if answer and required_sources <= {c["evidence_id"] for c in md.declared_support}:
+                            return finish(answer, checked.state, "sufficient-at-" + level)
+                        md.declared_support = []
             return finish(
                 f"I found multiple people or entities named {error.alias}. Please provide more identifying context.",
                 "INSUFFICIENT_EVIDENCE",
@@ -192,6 +213,27 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
             return finish(answer, decision.state, "sufficient-at-" + level)
     if decision and (answer := controller.answer(decision, terminal=True)):
         return finish(answer, decision.state, "supported-at-exhaustion")
+    if (
+        cap >= 3 and decision and decision.state == "INSUFFICIENT_EVIDENCE"
+        and controller.assessments < ctx.cfg.retrieval.sufficiency_max_assessments
+        and controller.generations < 2 and not md.degraded_sources
+    ):
+        try:
+            check_deadline()
+            originals = tools.original_action_turns(controller.plan, verified)
+        except (BudgetExceededError, OSError):
+            originals = []
+        if originals:
+            recovered = controller.assess([*originals, *controller.items], "L3_VECTOR",
+                                          preferred_ids={item.id for item in originals})
+            if recovered.state == "CONFLICTING_EVIDENCE":
+                return finish(
+                    "The supporting sources conflict. I cannot resolve them into one reliable answer.",
+                    recovered.state,
+                    "conflicting-source-evidence",
+                )
+            if recovered.state == "ANSWERABLE" and (answer := controller.answer(recovered)):
+                return finish(answer, recovered.state, "supported-at-exhaustion")
     if md.degraded_sources:
         return finish(
             "Some retrieval or answer services were unavailable. I could not verify a complete answer.",

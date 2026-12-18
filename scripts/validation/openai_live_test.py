@@ -1,6 +1,6 @@
 """End-to-end live validation against a remote model + real Neo4j + real Redis.
 
-Uses Muse Spark through OpenCode Go, matching the runtime config.
+Uses Hy4 Flash through OpenCode Go, matching the runtime config.
 
 Prerequisites:
   1. Docker running; `docker compose up -d` has brought up Neo4j + Redis.
@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             "api": {"api_key": os.environ["ENGRAM_API_KEY"]},
             "core_model": {
                 "provider": "openai_responses",
-                "model_path": "muse-spark-1.3-contributor",
+                "model_path": "hy4-flash",
                 "api_base": "https://opencode.ai/zen/go/v1",
                 "api_key": os.environ["OPENCODE_GO_API_KEY"],
                 "temperature": 1.0,
@@ -134,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
             },
             "frontier_llm": {
                 "provider": "openai_responses",
-                "model_path": "muse-spark-1.3-contributor",
+                "model_path": "hy4-flash",
                 "api_base": "https://opencode.ai/zen/go/v1",
                 "api_key": os.environ["OPENCODE_GO_API_KEY"],
                 "temperature": 1.0,

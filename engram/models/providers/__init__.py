@@ -38,7 +38,7 @@ _OPENAI_COMPAT_BASES: dict[str, str | None] = {
     "deepseek": "https://api.deepseek.com",
 }
 
-_MUSE_SPARK_MODEL = "muse-spark-1.3-contributor"
+_OPENCODE_GO_MODELS = {"muse-spark-1.3-contributor", "hy4-flash"}
 _OPENCODE_GO_BASE = "https://opencode.ai/zen/go/v1"
 
 
@@ -104,8 +104,8 @@ def _responses_connection(
     configured_base: str | None,
     configured_key: str | None,
 ) -> tuple[str | None, str | None]:
-    """Resolve the canonical Muse Spark endpoint without breaking custom gateways."""
-    if model != _MUSE_SPARK_MODEL:
+    """Resolve the canonical OpenCode Go endpoint without breaking custom gateways."""
+    if model not in _OPENCODE_GO_MODELS:
         return configured_base, configured_key
     return (
         configured_base or _OPENCODE_GO_BASE,

@@ -28,3 +28,10 @@ def test_unfinished_activity_has_no_successful_timing():
     row=activity_rows(history(complete=False),"private")[0]
     assert row["status"]=="UNFINISHED" and row["last_attempt_latency_ms"] is None
     assert row["schedule_to_terminal_ms"] is None and row["attempt_timing_status"]=="INCOMPLETE"
+
+
+def test_activity_trace_identity_includes_exact_workflow_run():
+    one = activity_rows(history(), "workflow", "run-one")[0]
+    two = activity_rows(history(), "workflow", "run-two")[0]
+    assert one["activity_trace_id"] != two["activity_trace_id"]
+    assert one["workflow_run_id"] == "run-one"

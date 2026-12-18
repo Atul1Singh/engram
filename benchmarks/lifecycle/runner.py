@@ -29,7 +29,7 @@ def evaluate(state, conversation, request, directory, progress):
     from engram.retrieval.orchestrator import run_query
     from engram.retrieval.planner import AdaptivePlanner
     selected = select(load(), request["profile"])
-    block = [e for e in evaluations(conversation, selected) if e.cutoff == request["session"] and (e.variant in {"completed", "annotation_limited"}) == request["final"]]
+    block = [e for e in evaluations(conversation, selected, profile=request["profile"]) if e.cutoff == request["session"] and (e.variant in {"completed", "annotation_limited"}) == request["final"]]
     path = directory/"checkpoints"/conversation.id/("completed.json.gz" if request["final"] else f"session-{request['session']:03d}.json.gz")
     data = restore(state, path)
     tid = use_tenant(state, conversation.id)
@@ -48,6 +48,8 @@ def evaluate(state, conversation, request, directory, progress):
     for evaluation in block:
         if evaluation.key in done:
             continue
+        from .preflight import check_provider_access
+        check_provider_access(directory)
         trace = Trace(f"{evaluation.key}:{uuid.uuid4().hex}",
                       evaluation_id=evaluation.key, qa_id=evaluation.question.qa_id)
         append(directory/"evaluation_attempts.jsonl", {"evaluation_id": evaluation.key, "trace_id": trace.identity, "state": "STARTED"})
@@ -102,7 +104,7 @@ def evaluate(state, conversation, request, directory, progress):
             if report["accounting"] == "MISMATCH":
                 raise RuntimeError("Provider accounting mismatch")
             progress.update(last_report_at=time.time())
-    if request["final"]:
+    if request["final"] and request["profile"] != "focused":
         from .audit import audit_question
         audits = {r["qa_id"] for r in read(directory/"semantic_audit.jsonl")}
         for evaluation in block:
@@ -116,9 +118,10 @@ def evaluate(state, conversation, request, directory, progress):
     atomic(directory/"verified_blocks"/f"{conversation.id}-{request['session']}-{request['final']}.json", {"before": before, "after": after, "evaluations": len(block), "status": "VERIFIED"})
 
 
-def action(state, request, directory, progress):
-    conversations = {c.id: c for c in load()}
-    conversation = conversations.get(request.get("conversation"))
+def action(state, request, directory, progress, *, conversation=None):
+    if conversation is None:
+        conversations = {c.id: c for c in load()}
+        conversation = conversations.get(request.get("conversation"))
     if conversation:
         tid = use_tenant(state, conversation.id)
     operation = request["action"]
@@ -131,7 +134,8 @@ def action(state, request, directory, progress):
             raise RuntimeError("Uncommitted older session in resumed ingestion prefix")
         return {"latest_session":latest,"committed_sessions":committed}
     elif operation == "ingest":
-        ingest_session(state, conversation, request["session"], directory, progress)
+        ingest_session(state, conversation, request["session"], directory, progress,
+                       bind_participants=request.get("bind_participants", False))
     elif operation == "close":
         close_session(state, conversation, request["session"])
     elif operation == "wait":
@@ -186,7 +190,7 @@ def action(state, request, directory, progress):
     return {"status": "COMPLETE"}
 
 
-def serve(directory):
+def serve(directory, *, handler=action, setup=None):
     assert_isolated()
     install()
     from engram.deps import get_state
@@ -199,8 +203,11 @@ def serve(directory):
     atomic(queue/"driver_ready.json", {"status": "READY"})
     progress = Progress(directory, phase="ready")
     meta=json.loads((directory/"run_manifest.json").read_text()) if (directory/"run_manifest.json").exists() else {}
-    selected=select(load(),meta.get("profile","pilot"))
-    progress.update(expected_ingestion_turns=sum(len(c.turns) for c in load() if any(q.qa_id in selected for q in c.questions)))
+    if setup is None:
+        selected=select(load(),meta.get("profile","pilot"))
+        progress.update(expected_ingestion_turns=sum(len(c.turns) for c in load() if any(q.qa_id in selected for q in c.questions)))
+    else:
+        setup(progress, meta)
     try:
         while True:
             requests = sorted(queue.glob("*.request.json"))
@@ -210,7 +217,7 @@ def serve(directory):
                     continue
                 request = json.loads(path.read_text())
                 try:
-                    result = action(state, request, directory, progress)
+                    result = handler(state, request, directory, progress)
                     atomic(response_path, {"status": "COMPLETE", "result": result})
                     if result == "STOP":
                         progress.close("STOPPED")

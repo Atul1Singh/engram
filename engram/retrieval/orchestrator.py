@@ -685,7 +685,8 @@ def _retrieve_typed_repository(
     return rows
 
 
-def _resolve_subject_ids(repository: Any, plan: RetrievalPlan, *, tenant_id: str) -> list[Any]:
+def _resolve_subject_ids(repository: Any, plan: RetrievalPlan, *, tenant_id: str,
+                         allow_ambiguous: bool = False, diagnostics: dict | None = None) -> list[Any]:
     resolver = getattr(repository, "resolve_aliases", None)
     if not callable(resolver):
         return []
@@ -698,6 +699,8 @@ def _resolve_subject_ids(repository: Any, plan: RetrievalPlan, *, tenant_id: str
             if key not in seen:
                 seen.add(key)
                 out.append(direct_id)
+            if diagnostics is not None:
+                diagnostics.setdefault("seed_groups", []).append([key])
             continue
         try:
             aliases = _invoke(
@@ -724,8 +727,19 @@ def _resolve_subject_ids(repository: Any, plan: RetrievalPlan, *, tenant_id: str
             for entity_id in (_field(alias, "entity_id") for alias in alias_rows)
             if entity_id is not None
         }
-        if len(candidate_ids) > 1:
+        if len(candidate_ids) > 1 and not allow_ambiguous:
             raise AmbiguousEntityReferenceError(hint, sorted(candidate_ids))
+        if diagnostics is not None and candidate_ids:
+            # Keep identities separate. Graph discovery can explore alternatives;
+            # direct fact lookup continues to require unambiguous identity.
+            bound = max(1, 200 // max(1, len(plan.entity_hints)))
+            selected = sorted(candidate_ids)[:bound]
+            diagnostics.setdefault("seed_groups", []).append(selected)
+            if len(candidate_ids) > 1:
+                diagnostics.setdefault("ambiguous_aliases", {})[hint] = len(candidate_ids)
+            if len(selected) < len(candidate_ids):
+                diagnostics["alias_seed_limit_reached"] = True
+            alias_rows = [row for row in alias_rows if str(_field(row, "entity_id")) in selected]
         for alias in alias_rows:
             entity_id = _field(alias, "entity_id")
             if entity_id is None:
@@ -894,6 +908,16 @@ def _hydrate_typed_repository(
             version = _field(state, "current_version")
             if version is None:
                 continue
+            event_id = _field(version, "source_event_id")
+            episode_origin = (
+                {"episode_source_event_id": event_id}
+                if event_id
+                and _field(node, "memory_type") == "EPISODE"
+                and _field(node, "tenant_id") == _field(version, "tenant_id") == tenant_id
+                and str(_field(version, "memory_id")) == str(memory_id)
+                and _field(node, "origin_event_id") == event_id
+                else {}
+            )
             data = RetrievalCandidate.from_row(
                 {
                     "memory_id": str(memory_id),
@@ -906,6 +930,7 @@ def _hydrate_typed_repository(
                     "retrieval_score": candidate.retrieval_score,
                     "context_anchor": (candidate.model_extra or {}).get("context_anchor"),
                     "canonical": True,
+                    **episode_origin,
                 },
                 retrieval_level="L2_verified",
                 canonical=True,

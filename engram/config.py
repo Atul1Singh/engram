@@ -111,7 +111,7 @@ class CoreModelConfig(BaseModel):
         "together",
         "deepseek",
     ] = "openai_responses"
-    model_path: str = "muse-spark-1.3-contributor"
+    model_path: str = "hy4-flash"
     api_base: str | None = None
     api_key: str | None = None
     temperature: float = 1.0
@@ -134,12 +134,12 @@ class FrontierLlmConfig(BaseModel):
         "together",
         "deepseek",
     ] = "openai_responses"
-    model_path: str = "muse-spark-1.3-contributor"
+    model_path: str = "hy4-flash"
     api_base: str | None = None
     api_key: str | None = None
     temperature: float = 1.0
     max_tokens: int = 4096
-    # Muse Spark's low reasoning effort leaves enough output budget for JSON.
+    # Low reasoning effort leaves enough output budget for JSON.
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = "low"
 
 

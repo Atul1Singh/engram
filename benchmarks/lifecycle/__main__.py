@@ -38,13 +38,13 @@ def verify_runtime_source(hashes):
     return {"status": "VERIFIED", "files": len(expected)}
 
 
-def manifest(directory, profile, config):
+def manifest(directory, profile, config, *, bind_participants=False):
     from .descriptive import REPORT_SCHEMA_VERSION
     from .vendor import verify_official_scorer
     scorer_verification = verify_official_scorer()
     dataset = load()
     selected = select(dataset, profile)
-    work = [e for c in dataset for e in evaluations(c, selected)]
+    work = [e for c in dataset for e in evaluations(c, selected, profile=profile)]
     source_files = [p for root in [ROOT/"engram",ROOT/"templates",ROOT/"benchmarks/lifecycle"] for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"]
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in source_files}
     import yaml
@@ -52,9 +52,12 @@ def manifest(directory, profile, config):
     config_hash = digest(configuration)
     value = {"schema_version":SCHEMA_VERSION,"run_id":directory.name,"profile":profile,"seed":42,"git_sha":output(["git","rev-parse","HEAD"]),"dirty_worktree":bool(output(["git","status","--porcelain"])),"working_tree_status":output(["git","status","--porcelain"]).splitlines(),"config_hash":config_hash,"config_source":str(Path(config).resolve()),"source_hashes":hashes,"dataset_sha256":DATASET_SHA256,"official_upstream_revision":UPSTREAM_REVISION,"dataset_audit":audit(dataset),"expected_questions":len(selected),"expected_evaluations":len(work),"expected_tracks":dict(Counter(e.track for e in work)),"hardware":{"platform":platform.platform(),"cpu":platform.processor(),"cpu_count":os.cpu_count()},"cache_policy":"Session and embedding Redis caches cleared on restore; native cache behavior within a frozen block. Cache encoding measured separately.","query_clock":"native real-time; literal dataset dates stored in UTC","comparison_protocol":{"candidates_per_channel":20,"rrf_k":60,"methods":["bm25","vector","hybrid","kg","hybrid_kg"],"answers_generated":False,"ranking":"native heuristics","hybrid_kg_order":"hybrid first then shortest graph bundles, union of shared-claim bundles"},"native_prompts_changed":False,"production_services_modified":False,"images":{}}
     path = directory/"run_manifest.json"
+    value["bind_participants"] = bind_participants
+    value["selected_ids"] = sorted(selected)
+    value["secondary_models_enabled"] = profile != "focused"
     # Pin the actual isolated images and disclose changed quality policies.
     value["images"] = {name: output(["docker", "image", "inspect", name, "--format", "{{.Id}}"])
-                       for name in image_names().values()}
+                       for kind, name in image_names().items() if kind != "scoring" or value["secondary_models_enabled"]}
     value["quality_modes"] = {section: configuration.get(section, {}).get(field, "legacy")
                               for section, field in [("retrieval", "quality_mode"),
                                   ("canonical_memory", "evidence_mode"), ("consolidation", "quality_mode")]}
@@ -63,11 +66,23 @@ def manifest(directory, profile, config):
     from engram.tokens import ENCODING_NAME
     value["compaction_encoding"] = ENCODING_NAME
     value["report_schema_version"] = REPORT_SCHEMA_VERSION
+    value["config_source_sha256"] = hashlib.sha256(Path(config).read_bytes()).hexdigest()
+    from .token_accounting import POLICY as TOKEN_POLICY, TEXT_FIELDS
+    value["context_token_measurement"] = {"policy": TOKEN_POLICY, "tokenizer": ENCODING_NAME,
+        "database_text_fields": sorted(TEXT_FIELDS), "source": "local_tokenizer_not_provider_billing",
+        "submission_boundary": "SDK request before submission", "section_counts_additive": False}
+    value["model_configuration"] = {role: {key: val for key, val in configuration.get(role, {}).items()
+        if key in {"provider", "model_path", "temperature", "max_tokens", "reasoning_effort", "timeout_seconds"}}
+        for role in ("core_model", "frontier_llm")}
     value["official_scorer_verification"] = scorer_verification
     value["runtime_source"] = verify_runtime_source(hashes)
+    value["runtime_dependencies"] = json.loads(output([
+        "docker", "run", "--rm", "--network", "none", image_names()["benchmark"], "python", "-c",
+        "import importlib.metadata as m,json; names=['engram','openai','temporalio','psycopg','pydantic','transformers','torch','sentence-transformers','tiktoken','neo4j','redis']; print(json.dumps({n:m.version(n) for n in names}))"]))
     if path.exists():
         previous=json.loads(path.read_text())
-        if any(previous[key] != value[key] for key in ["profile","git_sha","config_hash","dataset_sha256","source_hashes","images"]):
+        if (previous.get("bind_participants", False) != bind_participants
+                or any(previous.get(key) != value[key] for key in ["profile","git_sha","config_hash","config_source_sha256","dataset_sha256","source_hashes","images"])):
             raise RuntimeError("Cannot resume with changed source/config/image identity")
         return previous
     atomic(path,value)
@@ -80,7 +95,12 @@ def verify_stack(directory):
     project=env["LOCOMO_PROJECT"]
     ids=output(["docker","ps","-a","--filter",f"label=com.docker.compose.project={project}","--format","{{.ID}}"]).splitlines()
     inspected=json.loads(output(["docker","inspect",*ids]))
+    selected=json.loads((directory/"run_manifest.json").read_text())["images"]
+    expected_image=selected[env["LOCOMO_IMAGE"]]
     for container in inspected:
+        service=container["Config"]["Labels"].get("com.docker.compose.service")
+        if service in {"driver", "worker", "dispatcher", "init"} and container["Image"] != expected_image:
+            raise RuntimeError("Benchmark container image differs from its source-verified manifest")
         if container["HostConfig"].get("PortBindings"):
             raise RuntimeError("Benchmark service unexpectedly publishes a port")
         if any(not name.startswith(project+"_") for name in container["NetworkSettings"]["Networks"]):
@@ -92,6 +112,9 @@ def verify_stack(directory):
 
 
 def monitor(directory, action):
+    from .preflight import check_provider_access
+    if action not in {"report", "phase", "stop"}:
+        check_provider_access(directory)
     progress=directory/"progress.json"
     if progress.exists():
         state=json.loads(progress.read_text())
@@ -107,6 +130,9 @@ def monitor(directory, action):
 
 
 def rpc(directory, action, **values):
+    from .preflight import check_provider_access
+    if action not in {"report", "phase", "stop"}:
+        check_provider_access(directory)
     queue=directory/"commands"
     queue.mkdir(exist_ok=True)
     identity=f"{time.time_ns()}-{uuid.uuid4().hex}"
@@ -123,13 +149,16 @@ def rpc(directory, action, **values):
         if '"State":"running"' not in result.stdout.replace(" ",""):
             raise RuntimeError("Benchmark driver stopped; retained attempt journals require inspection")
     result=json.loads(reply.read_text())
+    if action not in {"report", "phase", "stop"}:
+        check_provider_access(directory)
     if result["status"] != "COMPLETE":
         raise RuntimeError(f"Benchmark action {action} failed: {result.get('error')}")
     return result.get("result")
 
 
-def validation(directory):
+def validation(directory, *, extra_tests=()):
     tests=["tests/benchmarks","tests/unit/test_quality_pipeline.py","tests/unit/test_ordered_retrieval.py","tests/unit/test_hybrid_retrieval.py","tests/unit/test_token_usage.py","tests/unit/test_retrieval_coverage.py","tests/integration/test_ordered_session_retrieval.py","tests/integration/test_ordered_graph_retrieval.py","tests/integration/test_overview_lineage.py","tests/integration/test_quality_retrieval.py","tests/integration/test_provider_recovery.py"]
+    tests.extend(extra_tests)
     result=compose(directory,"run","--rm","--no-deps","-e","LOCOMO_TRACE_DIR=/tmp/lifecycle-validation","driver","python","-m","pytest",*tests,"-q","-p","no:cacheprovider",capture=True,check=False)
     (directory/"validation.log").write_text(result.stdout+result.stderr)
     if result.returncode:
@@ -137,16 +166,30 @@ def validation(directory):
     atomic(directory/"validation.json",{"status":"PASSED","output":result.stdout,"tests":tests})
 
 
-def _run(profile, directory, config, *, skip_validation=False):
+def provider_preflight(directory):
+    from .preflight import ProviderPreflightError
+    result = compose(directory, "run", "--rm", "--no-deps", "preflight", capture=True, check=False)
+    (directory / "provider_preflight.log").write_text(result.stdout + result.stderr)
+    report_path = directory / "provider_preflight.json"
+    report = json.loads(report_path.read_text()) if report_path.exists() else {}
+    if result.returncode or report.get("status") != "PASSED":
+        raise ProviderPreflightError(report.get("reason") or "PROBE_PROCESS_FAILED")
+    # The rejected attempts remain in append-only SDK journals. Clear the active
+    # stop marker only after both configured providers pass fresh authentication.
+    (directory / "provider_access_failure.json").unlink(missing_ok=True)
+
+
+def _run(profile, directory, config, *, skip_validation=False, bind_participants=False):
     directory=Path(directory).resolve()
     directory.mkdir(parents=True,exist_ok=True)
     project="engram-lifecycle-"+profile+"-"+hashlib.sha256(str(directory).encode()).hexdigest()[:12]
     prepare(directory,config,project)
-    meta=manifest(directory,profile,config)
+    meta=manifest(directory,profile,config,bind_participants=bind_participants)
     service_state=compose(directory,"ps","--all","--format","json",capture=True,check=False)
     services=[json.loads(line) for line in service_state.stdout.splitlines() if line.strip()]
     if not any(s["Service"] in {"worker","dispatcher","driver"} and s.get("State") in {"running","paused"} for s in services):
         recover_offline(directory)
+    provider_preflight(directory)
     print(f"Starting {profile}: {meta['expected_questions']} questions; {meta['expected_tracks']}",flush=True)
     # Native source image and benchmark tools use separate tags. No production
     # container is selected by any Compose command in this module.
@@ -167,7 +210,7 @@ def _run(profile, directory, config, *, skip_validation=False):
         for conversation in dataset:
             if not any(q.qa_id in selected for q in conversation.questions):
                 continue
-            work=evaluations(conversation,selected)
+            work=evaluations(conversation,selected,profile=profile)
             cuts={e.cutoff for e in work if e.variant in {"evidence_session","following_session"}}
             completed_path=directory/"checkpoints"/conversation.id/"completed.json.gz"
             try:
@@ -177,7 +220,7 @@ def _run(profile, directory, config, *, skip_validation=False):
                         if session in resume["committed_sessions"]:
                             continue
                         compose(directory,"unpause","worker","dispatcher",check=False,capture=True)
-                        rpc(directory,"ingest",conversation=conversation.id,session=session)
+                        rpc(directory,"ingest",conversation=conversation.id,session=session,bind_participants=bind_participants)
                         rpc(directory,"wait",conversation=conversation.id,session=session)
                         compose(directory,"pause","worker","dispatcher")
                         rpc(directory,"snapshot",conversation=conversation.id,session=session,final=False)
@@ -201,19 +244,25 @@ def _run(profile, directory, config, *, skip_validation=False):
                 failures.append({"conversation":conversation.id,"error_type":type(error).__name__,"message":str(error)})
                 atomic(directory/"block_failures.json",failures)
                 print("INCOMPLETE block: "+json.dumps(failures[-1]),flush=True)
+                from .preflight import ProviderAccessError, check_provider_access
+                if isinstance(error, ProviderAccessError):
+                    raise
+                check_provider_access(directory)
         rpc(directory,"report",provisional=True)
-        rpc(directory,"phase",phase="secondary_scoring")
-        from .infrastructure import dotenv
-        scoring_name=dotenv(directory/".runtime/compose.env")["LOCOMO_PROJECT"]+"-secondary-scoring"
-        try:
-            result=compose(directory,"run","--rm","--no-deps","--name",scoring_name,"scoring",capture=True,check=False,monitor=lambda:monitor(directory,"secondary_scoring"))
-        finally:
-            # A failed monitoring callback must not orphan the private CPU job.
-            subprocess.run(["docker","rm","--force",scoring_name],capture_output=True,check=False)
-        (directory/"secondary_scoring.log").write_text(result.stdout+result.stderr)
+        secondary_exit_code = None
+        if profile != "focused":
+            rpc(directory,"phase",phase="secondary_scoring")
+            from .infrastructure import dotenv
+            scoring_name=dotenv(directory/".runtime/compose.env")["LOCOMO_PROJECT"]+"-secondary-scoring"
+            try:
+                result=compose(directory,"run","--rm","--no-deps","--name",scoring_name,"scoring",capture=True,check=False,monitor=lambda:monitor(directory,"secondary_scoring"))
+            finally:
+                subprocess.run(["docker","rm","--force",scoring_name],capture_output=True,check=False)
+            (directory/"secondary_scoring.log").write_text(result.stdout+result.stderr)
+            secondary_exit_code = result.returncode
         rpc(directory,"phase",phase="reporting")
         summary=rpc(directory,"report",provisional=False)
-        atomic(directory/"rollout_status.json",{"summary":summary,"block_failures":failures,"secondary_exit_code":result.returncode})
+        atomic(directory/"rollout_status.json",{"summary":summary,"block_failures":failures,"secondary_exit_code":secondary_exit_code})
         rpc(directory,"phase",phase="complete" if summary["status"] in {"COMPLETE","COMPLETE_WITH_ERRORS"} else "incomplete",status=summary["status"])
         return summary
     finally:
@@ -222,7 +271,7 @@ def _run(profile, directory, config, *, skip_validation=False):
         compose(directory,"stop","driver",check=False,capture=True)
 
 
-def run(profile,directory,config,*,skip_validation=False):
+def run(profile,directory,config,*,skip_validation=False,bind_participants=False):
     import fcntl
     directory=Path(directory).resolve()
     directory.mkdir(parents=True,exist_ok=True)
@@ -231,12 +280,23 @@ def run(profile,directory,config,*,skip_validation=False):
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("A benchmark host already owns this run directory") from None
-        return _run(profile,directory,config,skip_validation=skip_validation)
+        return _run(profile,directory,config,skip_validation=skip_validation,bind_participants=bind_participants)
+
+
+def track_stage(directory, stage, status, **details):
+    """Small durable entry point for monitoring builds and all benchmark phases."""
+    path = Path(directory) / "execution_status.json"
+    previous = json.loads(path.read_text()) if path.exists() else {"schema_version": 1, "stages": {}}
+    previous.update(current_stage=stage, status=status,
+                    updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    previous["stages"][stage] = {"status": status, **details}
+    atomic(path, previous)
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile",choices=["pilot","validation","full","pilot-then-full"],default="pilot-then-full")
+    parser.add_argument("--profile",choices=["focused","pilot","validation","full","pilot-then-full"],default="pilot-then-full")
+    parser.add_argument("--bind-participants",action="store_true",help="Candidate LoCoMo ingestion with explicit transcript identities")
     parser.add_argument("--config",default="config.prod.yaml")
     parser.add_argument("--run-dir",type=Path)
     parser.add_argument("--build",action="store_true")
@@ -245,16 +305,32 @@ def main():
     parser.add_argument("--skip-validation",action="store_true",help="For development only; run is not publishable without validation.json")
     args=parser.parse_args()
     os.environ["LOCOMO_IMAGE_TAG"] = args.image_tag
-    if args.build:
-        images = image_names()
-        subprocess.run(["docker","build","-t",images["native"],"-f","Dockerfile","."],cwd=ROOT,check=True)
-        for target in ("benchmark", "scoring"):
-            subprocess.run(["docker","build","--target",target,"-t",images[target],"--build-arg", "BASE_IMAGE=" + images["native"],"-f","benchmarks/lifecycle/Dockerfile","benchmarks"],cwd=ROOT,check=True)
-    profiles=["pilot","validation","full"] if args.profile == "pilot-then-full" else [args.profile]
     group=args.run_dir or ROOT/"benchmarks/results/lifecycle"/time.strftime("%Y%m%d-%H%M%S")
+    if args.build:
+        track_stage(group, "build", "RUNNING", image_tag=args.image_tag)
+        try:
+            images = image_names()
+            subprocess.run(["docker","build","-t",images["native"],"-f","Dockerfile","."],cwd=ROOT,check=True)
+            for target in (("benchmark",) if args.profile == "focused" else ("benchmark", "scoring")):
+                subprocess.run(["docker","build","--target",target,"-t",images[target],"--build-arg", "BASE_IMAGE=" + images["native"],"-f","benchmarks/lifecycle/Dockerfile","benchmarks"],cwd=ROOT,check=True)
+        except (Exception, KeyboardInterrupt) as error:
+            from .observer import error_info
+            track_stage(group, "build", "INCOMPLETE", error=error_info(error))
+            raise
+        track_stage(group, "build", "COMPLETE", image_tag=args.image_tag)
+    profiles=["pilot","validation","full"] if args.profile == "pilot-then-full" else [args.profile]
     for profile in profiles:
         directory=group/profile if len(profiles)>1 else group
-        result=run(profile,directory,args.config,skip_validation=args.skip_validation)
+        track_stage(group, profile, "RUNNING", run_directory=str(directory))
+        try:
+            result=run(profile,directory,args.config,skip_validation=args.skip_validation,bind_participants=args.bind_participants)
+        except (Exception, KeyboardInterrupt) as error:
+            from .observer import error_info
+            track_stage(group, profile, "INCOMPLETE", error=error_info(error),
+                        blocked_reason=getattr(error, "reason", None), run_directory=str(directory))
+            raise
+        track_stage(group, profile, result["status"], run_directory=str(directory),
+                    executed=result.get("executed"), expected=result.get("expected"))
         print(json.dumps(result),flush=True)
         if result["status"] not in {"COMPLETE","COMPLETE_WITH_ERRORS"}:
             print("Rollout stopped: incomplete pilot/validation measurements require inspection.",flush=True)

@@ -4,7 +4,7 @@ LoCoMo answers are free-form ("Psychology, counseling certification"), so a
 string match cannot decide correctness -- Engram may phrase the same fact
 completely differently. We ask a model to grade semantic equivalence instead.
 
-Judge model: Muse Spark through the OpenCode Go Responses API, matching
+Judge model: Hy4 Flash through the OpenCode Go Responses API, matching
 Engram's production model path.
 
 Two grading modes:
@@ -30,7 +30,7 @@ import openai
 
 # Defaults mirror config.yaml so the judge lines up with Engram's own provider.
 DEFAULT_BASE = "https://opencode.ai/zen/go/v1"
-DEFAULT_MODEL = "muse-spark-1.3-contributor"
+DEFAULT_MODEL = "hy4-flash"
 
 
 @dataclass

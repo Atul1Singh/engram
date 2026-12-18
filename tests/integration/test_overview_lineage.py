@@ -264,20 +264,19 @@ def test_deleted_child_does_not_prevent_current_overview(tree):
     assert repo.get_overview(folder.id, tenant_id=TENANT, require_current=True) is not None
 
 
-def test_oversized_scope_fails_before_model_and_publication(tree):
+def test_oversized_scope_is_paginated_without_inventing_claims(tree):
     from unittest.mock import Mock
-
-    from engram.consolidation.canonical import OverviewInputBudgetError
 
     repo, _, _, folder, _ = tree
     other = repo.create_memory(memory_type="ENTITY", canonical_name="Bob", tenant_id=TENANT)
     repo.add_hierarchy(parent_id=folder.id, child_id=other.id, tenant_id=TENANT)
     model = Mock()
-    with pytest.raises(OverviewInputBudgetError, match="partition"):
-        consolidate_overview(node_id=str(folder.id), repository=repo, core=model,
-            cfg=ConsolidationConfig(quality_mode="enforce", overview_max_children=1), tenant_id=TENANT)
+    consolidate_overview(node_id=str(folder.id), repository=repo, core=model,
+        cfg=ConsolidationConfig(quality_mode="enforce", overview_max_children=1), tenant_id=TENANT)
     model.complete.assert_not_called()
-    assert repo.get_overview(folder.id, tenant_id=TENANT) is None
+    overview = repo.get_overview(folder.id, tenant_id=TENANT, require_current=True)
+    assert overview is not None
+    assert overview.model_metadata["input_claim_ids"] == []
 
 
 def test_episode_writes_request_tenant_scoped_consolidation(tree):

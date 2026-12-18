@@ -1,4 +1,4 @@
-# Engram config — Muse Spark via the OpenCode Go Responses API.
+# Engram config — Hy4 Flash via the OpenCode Go Responses API.
 # Use: ENGRAM_CONFIG_PATH=./config.opencode-go.yaml python -m engram.cli smoke
 
 api:
@@ -19,25 +19,25 @@ gating:
   memory_hit_threshold: 0.75
 
 core_model:
-  # Muse Spark is exposed through OpenCode Go's Responses API.
+  # Hy4 Flash is exposed through OpenCode Go's Responses API.
   provider: "openai_responses"
-  model_path: "muse-spark-1.3-contributor"
+  model_path: "hy4-flash"
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
-  # OpenCode Go's Muse Spark endpoint accepts only temperature=1.
+  # OpenCode Go's Responses endpoint accepts temperature=1.
   temperature: 1
   max_tokens: 2048
   reasoning_effort: "low"
   timeout_seconds: 60
 
 frontier_llm:
-  # Muse Spark is exposed by OpenCode Go through /responses, not
+  # Hy4 Flash is exposed by OpenCode Go through /responses, not
   # /chat/completions, so use Engram's dedicated Responses API adapter.
   provider: "openai_responses"
-  model_path: "muse-spark-1.3-contributor"
+  model_path: "hy4-flash"
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
-  # OpenCode Go's Muse Spark endpoint accepts only temperature=1.
+  # OpenCode Go's Responses endpoint accepts temperature=1.
   temperature: 1
   max_tokens: 4096
   # Reserve enough tokens for the JSON verdict and answer rather than spending
