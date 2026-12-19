@@ -896,11 +896,13 @@ def _hydrate_typed_repository(
         if candidate.claim_id:
             claims = [row for row in claims if str(_field(row, "id")) == candidate.claim_id]
         if plan.predicate_hint:
-            claims = [
+            matched = [
                 row
                 for row in claims
                 if _predicate_equal(_field(row, "predicate"), plan.predicate_hint)
             ]
+            if matched or candidate.retrieval_level != "L2_hybrid":
+                claims = matched
         if not claims:
             # A graph candidate can identify a memory without a claim.  The
             # current version is still canonical evidence for overview-like
@@ -1040,10 +1042,31 @@ def _hybrid_retrieve(
                 "timeout_s": cfg.hybrid_timeout_seconds,
             },
         )
-    if callable(vector) and ctx.embed is not None:
+        if plan.search_terms:
+            from engram.retrieval.tools import MemoryTools, _lexical_words
 
-        def vector_call():
-            embedding = ctx.embed.embed(plan.query)
+            if MemoryTools.is_broad_enumeration(plan.query):
+                expanded_q = " ".join(
+                    _lexical_words(" ".join([*plan.search_terms, *plan.entity_hints]))[:20]
+                )
+                if expanded_q:
+                    channels["bm25_expanded"] = lambda q=expanded_q: _invoke(
+                        lexical,
+                        {
+                            "query": q,
+                            "k": cfg.hybrid_candidates_per_channel,
+                            "tenant_id": tenant_id,
+                            "timeout_s": cfg.hybrid_timeout_seconds,
+                        },
+                    )
+    if callable(vector) and ctx.embed is not None:
+        import threading
+
+        embed_lock = threading.Lock()
+
+        def vector_call(text: str = plan.query):
+            with embed_lock:
+                embedding = ctx.embed.embed(text)
             return _invoke(
                 vector,
                 {
@@ -1057,6 +1080,14 @@ def _hybrid_retrieve(
             )
 
         channels["vector"] = vector_call
+        if plan.search_terms:
+            from engram.retrieval.tools import MemoryTools
+
+            if MemoryTools.is_broad_enumeration(plan.query) or re.search(
+                r"\b(?:would|could|might|likely)\b", plan.query, re.I
+            ):
+                vec_text = f"{plan.query} " + " ".join(str(t) for t in plan.search_terms[:12])
+                channels["vector_expanded"] = lambda text=vec_text: vector_call(text)
     found = discover(
         channels, timeout=cfg.hybrid_timeout_seconds, limit=cfg.hybrid_candidates_per_channel
     )

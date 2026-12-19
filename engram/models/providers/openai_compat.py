@@ -64,6 +64,7 @@ _FRONTIER_SYSTEM = (
     "Minimal Sufficient Context (MSC) block and a user query.\n\n"
     "Emit exactly one JSON object, no prose, no markdown fences:\n"
     "{\n"
+    '  "analysis": "1-2 brief sentences verifying the key entity, dates, counts, or direction from the MSC before deciding",\n'
     '  "verdict": "ANSWER" | "NEED_MORE",\n'
     '  "answer": "final answer text (required when verdict=ANSWER)",\n'
     '  "reason": "why more context is needed (required when verdict=NEED_MORE)",\n'
@@ -72,6 +73,23 @@ _FRONTIER_SYSTEM = (
     "}\n\n"
     "Use ANSWER when the MSC contains sufficient information. Use NEED_MORE only if "
     "a specific missing fact blocks the answer; cite what is missing in `reason`.\n"
+    "Do not fabricate citations — only reference information present in the MSC.\n"
+    "Annotations like [ACTIVE], [HISTORICAL: ...], [LOW_CONFIDENCE: 0.45] tell you "
+    "the status of each retrieved memory; prefer ACTIVE and note uncertainty when "
+    "using LOW_CONFIDENCE."
+)
+
+_FRONTIER_SYSTEM_FINAL = (
+    "You are the final-answer generator in the Engram memory system. You receive a "
+    "Minimal Sufficient Context (MSC) block and a user query.\n\n"
+    "This is the FINAL call — NEED_MORE is NOT allowed. You MUST emit verdict=\"ANSWER\" "
+    "with the best concise supported answer from the MSC.\n"
+    "Emit exactly one JSON object, no prose, no markdown fences:\n"
+    "{\n"
+    '  "analysis": "1-2 brief sentences verifying the key entity, dates, counts, or direction from the MSC before answering",\n'
+    '  "verdict": "ANSWER",\n'
+    '  "answer": "concise final answer text (required, non-empty)"\n'
+    "}\n\n"
     "Do not fabricate citations — only reference information present in the MSC.\n"
     "Annotations like [ACTIVE], [HISTORICAL: ...], [LOW_CONFIDENCE: 0.45] tell you "
     "the status of each retrieved memory; prefer ACTIVE and note uncertainty when "
@@ -278,6 +296,8 @@ class OpenAIResponsesCoreProvider(CoreModelProvider):
             "max_output_tokens": max_tokens,
             "temperature": temperature,
         }
+        if _supports_json_mode(self.cfg.api_base):
+            kwargs["text"] = {"format": {"type": "json_object"}}
         # Muse Spark otherwise may consume the entire output budget on hidden
         # reasoning and return no visible JSON to the gate/extractor.
         if self.cfg.reasoning_effort is not None:
@@ -421,20 +441,18 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
         user_query: str,
         allow_need_more: bool = True,
     ) -> FrontierVerdict:
-        system_text = (system_prompt or "") + "\n\n" + _FRONTIER_SYSTEM
-        if not allow_need_more:
-            system_text += (
-                "\n\nThis is the final call. You MUST emit ANSWER with a best-effort "
-                "answer even if context is incomplete."
-            )
+        frontier_frame = _FRONTIER_SYSTEM if allow_need_more else _FRONTIER_SYSTEM_FINAL
+        system_text = (system_prompt or "") + "\n\n" + frontier_frame
         user_text = f"<msc>\n{msc}\n</msc>\n\n<user_query>\n{user_query}\n</user_query>"
         started = time.perf_counter()
         try:
             resp = self._call_chat(system=system_text, user=user_text)
         except openai.APIError as err:
             raise CoreModelError(f"openai-compat frontier API error: {err}") from err
-        latency_ms = (time.perf_counter() - started) * 1000
         raw_text = resp.choices[0].message.content or ""
+        usage = getattr(resp, "usage", None)
+        tokens_in = getattr(usage, "prompt_tokens", None) if usage else None
+        tokens_out = getattr(usage, "completion_tokens", None) if usage else None
 
         try:
             data = CoreModelProvider.extract_json(raw_text)
@@ -445,15 +463,44 @@ class OpenAICompatFrontierProvider(FrontierLLMProvider):
         if not isinstance(data, dict) or data.get("verdict") not in {"ANSWER", "NEED_MORE"}:
             raise CoreModelError(f"frontier returned invalid verdict: {raw_text[:200]!r}")
 
-        usage = getattr(resp, "usage", None)
+        if not allow_need_more and (
+            data.get("verdict") != "ANSWER" or not str(data.get("answer") or "").strip()
+        ):
+            log.info("openai_compat_frontier: final call returned NEED_MORE/empty, retrying for ANSWER")
+            try:
+                retry_resp = self._call_chat(
+                    system=system_text,
+                    user=(
+                        f"{user_text}\n\nNEED_MORE is not allowed on this final call. "
+                        'Emit ONLY a JSON object with "analysis", "verdict": "ANSWER", and a non-empty concise "answer" '
+                        "synthesized from the supplied MSC."
+                    ),
+                )
+                retry_raw = retry_resp.choices[0].message.content or ""
+                retry_data = CoreModelProvider.extract_json(retry_raw)
+                if isinstance(retry_data, dict) and retry_data.get("verdict") in {"ANSWER", "NEED_MORE"}:
+                    data = retry_data
+                retry_usage = getattr(retry_resp, "usage", None)
+                tokens_in = _sum_usage(
+                    tokens_in,
+                    getattr(retry_usage, "prompt_tokens", None) if retry_usage else None,
+                )
+                tokens_out = _sum_usage(
+                    tokens_out,
+                    getattr(retry_usage, "completion_tokens", None) if retry_usage else None,
+                )
+            except (openai.APIError, CoreModelError):
+                pass
+
+        latency_ms = (time.perf_counter() - started) * 1000
         return FrontierVerdict(
             verdict=data["verdict"],
             answer=data.get("answer"),
             reason=data.get("reason"),
             suggested_queries=data.get("suggested_queries") or [],
             suggested_depth=data.get("suggested_depth"),
-            tokens_in=getattr(usage, "prompt_tokens", None) if usage else None,
-            tokens_out=getattr(usage, "completion_tokens", None) if usage else None,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
             latency_ms=latency_ms,
         )
 
@@ -526,6 +573,8 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
             "max_output_tokens": self.cfg.max_tokens,
             "temperature": self.cfg.temperature,
         }
+        if _supports_json_mode(getattr(self.cfg, "api_base", None)):
+            kwargs["text"] = {"format": {"type": "json_object"}}
         if self.cfg.reasoning_effort is not None:
             kwargs["reasoning"] = {"effort": self.cfg.reasoning_effort}
         headers = opencode_headers(getattr(self.cfg, "api_base", None))
@@ -547,12 +596,40 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
         except openai.APIError as err:
             raise CoreModelError(f"openai-responses frontier planning API error: {err}") from err
         usage = getattr(response, "usage", None)
-        return _retrieval_result(
-            _require_response_output_text(response),
-            tokens_in=getattr(usage, "input_tokens", None) if usage else None,
-            tokens_out=getattr(usage, "output_tokens", None) if usage else None,
-            latency_ms=(time.perf_counter() - started) * 1000,
-        )
+        tokens_in = getattr(usage, "input_tokens", None) if usage else None
+        tokens_out = getattr(usage, "output_tokens", None) if usage else None
+        try:
+            return _retrieval_result(
+                _require_response_output_text(response),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                latency_ms=(time.perf_counter() - started) * 1000,
+            )
+        except CoreModelError:
+            log.info("openai_responses_frontier: malformed planning JSON, retrying with correction")
+            try:
+                retry_resp = self._call_responses(
+                    system=system,
+                    user=(
+                        f"{user_prompt}\n\nYour previous response was not valid JSON. "
+                        "Respond with ONLY the JSON object, no prose or fences."
+                    ),
+                )
+            except openai.APIError as err:
+                raise CoreModelError(f"openai-responses frontier planning API error: {err}") from err
+            retry_usage = getattr(retry_resp, "usage", None)
+            return _retrieval_result(
+                _require_response_output_text(retry_resp),
+                tokens_in=_sum_usage(
+                    tokens_in,
+                    getattr(retry_usage, "input_tokens", None) if retry_usage else None,
+                ),
+                tokens_out=_sum_usage(
+                    tokens_out,
+                    getattr(retry_usage, "output_tokens", None) if retry_usage else None,
+                ),
+                latency_ms=(time.perf_counter() - started) * 1000,
+            )
 
     def answer(
         self,
@@ -562,39 +639,92 @@ class OpenAIResponsesFrontierProvider(FrontierLLMProvider):
         user_query: str,
         allow_need_more: bool = True,
     ) -> FrontierVerdict:
-        system_text = (system_prompt or "") + "\n\n" + _FRONTIER_SYSTEM
-        if not allow_need_more:
-            system_text += (
-                "\n\nThis is the final call. You MUST emit ANSWER with a best-effort "
-                "answer even if context is incomplete."
-            )
+        frontier_frame = _FRONTIER_SYSTEM if allow_need_more else _FRONTIER_SYSTEM_FINAL
+        system_text = (system_prompt or "") + "\n\n" + frontier_frame
         user_text = f"<msc>\n{msc}\n</msc>\n\n<user_query>\n{user_query}\n</user_query>"
         started = time.perf_counter()
         try:
             resp = self._call_responses(system=system_text, user=user_text)
         except openai.APIError as err:
             raise CoreModelError(f"openai-responses frontier API error: {err}") from err
-        latency_ms = (time.perf_counter() - started) * 1000
         raw_text = _response_output_text(resp)
-
-        try:
-            data = CoreModelProvider.extract_json(raw_text)
-        except CoreModelError as err:
-            raise CoreModelError(
-                f"frontier returned unparseable output: {raw_text[:200]!r}"
-            ) from err
-        if not isinstance(data, dict) or data.get("verdict") not in {"ANSWER", "NEED_MORE"}:
-            raise CoreModelError(f"frontier returned invalid verdict: {raw_text[:200]!r}")
-
         usage = getattr(resp, "usage", None)
+        tokens_in = getattr(usage, "input_tokens", None) if usage else None
+        tokens_out = getattr(usage, "output_tokens", None) if usage else None
+
+        def _parse_verdict(text: str) -> dict[str, Any]:
+            try:
+                parsed = CoreModelProvider.extract_json(text)
+            except CoreModelError as err:
+                raise CoreModelError(
+                    f"frontier returned unparseable output: {text[:200]!r}"
+                ) from err
+            if not isinstance(parsed, dict) or parsed.get("verdict") not in {"ANSWER", "NEED_MORE"}:
+                raise CoreModelError(f"frontier returned invalid verdict: {text[:200]!r}")
+            return parsed
+
+        needs_final_retry = False
+        try:
+            data = _parse_verdict(raw_text)
+            if not allow_need_more and (
+                data.get("verdict") != "ANSWER" or not str(data.get("answer") or "").strip()
+            ):
+                needs_final_retry = True
+        except CoreModelError:
+            data = None
+
+        if data is None or needs_final_retry:
+            if needs_final_retry:
+                log.info("openai_responses_frontier: final call returned NEED_MORE/empty, retrying for ANSWER")
+                retry_instruction = (
+                    f"{user_text}\n\nNEED_MORE is NOT allowed on this final call. "
+                    'Emit ONLY a JSON object with "analysis", "verdict": "ANSWER", and a non-empty concise "answer" '
+                    "synthesized directly from the supplied MSC (combine documented clues rather than refusing)."
+                )
+            else:
+                log.info("openai_responses_frontier: malformed verdict JSON, retrying with correction")
+                retry_instruction = (
+                    f"{user_text}\n\nYour previous response was not a valid JSON verdict object. "
+                    'Respond with ONLY a single JSON object containing "analysis", "verdict" '
+                    '("ANSWER" or "NEED_MORE"), and "answer", no prose or fences.'
+                )
+            try:
+                retry_resp = self._call_responses(system=system_text, user=retry_instruction)
+            except openai.APIError as err:
+                if data is not None:
+                    retry_resp = None
+                else:
+                    raise CoreModelError(f"openai-responses frontier API error: {err}") from err
+            if retry_resp is not None:
+                retry_raw = (
+                    _response_output_text(retry_resp)
+                    if data is not None
+                    else _require_response_output_text(retry_resp)
+                )
+                try:
+                    data = _parse_verdict(retry_raw)
+                except CoreModelError:
+                    if data is None:
+                        raise
+                retry_usage = getattr(retry_resp, "usage", None)
+                tokens_in = _sum_usage(
+                    tokens_in,
+                    getattr(retry_usage, "input_tokens", None) if retry_usage else None,
+                )
+                tokens_out = _sum_usage(
+                    tokens_out,
+                    getattr(retry_usage, "output_tokens", None) if retry_usage else None,
+                )
+
+        latency_ms = (time.perf_counter() - started) * 1000
         return FrontierVerdict(
             verdict=data["verdict"],
             answer=data.get("answer"),
             reason=data.get("reason"),
             suggested_queries=data.get("suggested_queries") or [],
             suggested_depth=data.get("suggested_depth"),
-            tokens_in=getattr(usage, "input_tokens", None) if usage else None,
-            tokens_out=getattr(usage, "output_tokens", None) if usage else None,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
             latency_ms=latency_ms,
         )
 

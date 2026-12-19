@@ -131,25 +131,37 @@ class ControlPlaneQueries:
         """
         if not search_query:
             return []
-        text_expr = (
-            "to_tsvector('simple', "
+        raw_expr = (
             "COALESCE(payload::jsonb #>> '{turn_pair,user,content}', '') || ' ' || "
-            "COALESCE(payload::jsonb #>> '{turn_pair,assistant,content}', ''))"
+            "COALESCE(payload::jsonb #>> '{turn_pair,assistant,content}', '')"
+        )
+        simple_vec = f"to_tsvector('simple', {raw_expr})"
+        english_vec = f"to_tsvector('english', {raw_expr})"
+        english_safe = (
+            "(position('&' in CAST(? AS TEXT)) = 0 "
+            "OR position('&' in to_tsquery('english', ?)::text) > 0)"
         )
         rows = self.get_conn().execute(
             "SELECT event_id, session_id, event_type, payload, created_at, "
-            f"ts_rank_cd({text_expr}, to_tsquery('simple', ?)) AS score "
+            f"GREATEST(ts_rank_cd({simple_vec}, to_tsquery('simple', ?)), "
+            f"CASE WHEN {english_safe} THEN 0.9::real * ts_rank_cd({english_vec}, to_tsquery('english', ?)) "
+            "ELSE 0::real END) AS score "
             "FROM events WHERE tenant_id = ? "
             "AND event_type IN ('INGEST', 'QUERY') "
             "AND session_id IS NOT NULL AND session_id NOT IN ('', 'stateless') "
             "AND (CAST(? AS TEXT) IS NULL OR session_id <> ?) "
             "AND (CAST(? AS TEXT) IS NULL OR session_id = ?) "
-            f"AND ({text_expr} @@ to_tsquery('simple', ?) "
+            f"AND ({simple_vec} @@ to_tsquery('simple', ?) "
+            f"OR ({english_safe} AND {english_vec} @@ to_tsquery('english', ?)) "
             "OR session_id = ANY(CAST(? AS TEXT[]))) "
             "ORDER BY score DESC, created_at DESC, event_id DESC LIMIT ?",
-            (search_query, tenant_id, exclude_session_id, exclude_session_id,
-             only_session_id, only_session_id,
-             search_query, session_ids or [], max(1, min(limit, 30))),
+            (
+                search_query, search_query, search_query, search_query,
+                tenant_id, exclude_session_id, exclude_session_id,
+                only_session_id, only_session_id,
+                search_query, search_query, search_query, search_query,
+                session_ids or [], max(1, min(limit, 80)),
+            ),
         ).fetchall()
         return [dict(row, payload=json.loads(row['payload'])) for row in rows]
 

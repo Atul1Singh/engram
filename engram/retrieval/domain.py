@@ -105,6 +105,7 @@ class RetrievalPlan(BaseModel):
     entity_hints: list[str] = Field(default_factory=list, max_length=16)
     predicate_hint: str | None = Field(default=None, max_length=128)
     required_predicates: list[str] = Field(default_factory=list, max_length=16)
+    search_terms: list[str] = Field(default_factory=list, max_length=16)
     temporal_scope: TemporalScope = Field(default_factory=TemporalScope)
     requires_evidence: bool = False
     requires_conflict_check: bool = False

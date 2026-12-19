@@ -14,7 +14,8 @@ core_model:
   # This provider accepts temperature=1 only.
   temperature: 1
   max_tokens: 2048
-  reasoning_effort: "low"
+  # hy4-flash treats low/minimal/omitted reasoning as full thinking and starves max_output_tokens.
+  reasoning_effort: "none"
   timeout_seconds: 60
 
 frontier_llm:
@@ -23,7 +24,8 @@ frontier_llm:
   api_base: "https://opencode.ai/zen/go/v1"
   api_key: ${OPENCODE_GO_API_KEY}
   temperature: 1
-  reasoning_effort: "low"
+  # hy4-flash treats low/minimal/omitted reasoning as full thinking and starves max_output_tokens.
+  reasoning_effort: "none"
 
 canonical_memory:
   enabled: true
@@ -84,6 +86,11 @@ consolidation:
 retrieval:
   quality_mode: enforce
   max_l1_vector_results: 12
+  sufficiency_input_tokens: 14000
+  session_budget_tokens: 11500
+  conversation_candidates: 60
+  past_session_limit: 24
+  hybrid_candidates_per_channel: 30
   overview_budget_tokens: 6000
   full_doc_budget_tokens: 20000
 

@@ -305,3 +305,97 @@ def test_openai_compat_frontier_maps_api_errors_to_core_model_error():
 
     with pytest.raises(CoreModelError, match="frontier API error"):
         provider.answer(system_prompt="", msc="", user_query="test")
+
+
+def test_openai_responses_frontier_retries_on_plain_text_and_sets_json_mode():
+    from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
+    provider = OpenAIResponsesFrontierProvider(
+        FrontierLlmConfig(
+            provider="openai_responses",
+            api_key="sk-test",
+            api_base="https://opencode.ai/zen/go/v1",
+            model_path="hy4-flash",
+            temperature=1.0,
+        )
+    )
+    bad = MagicMock(output_text="READY", usage=MagicMock(input_tokens=10, output_tokens=2))
+    good = MagicMock(
+        output_text=json.dumps({"verdict": "ANSWER", "answer": "READY"}),
+        usage=MagicMock(input_tokens=14, output_tokens=6),
+    )
+    provider._client.responses.create = MagicMock(side_effect=[bad, good])
+
+    result = provider.answer(system_prompt="Return JSON.", msc="ctx", user_query="q")
+
+    assert result.verdict == "ANSWER"
+    assert result.answer == "READY"
+    assert result.tokens_in == 24
+    assert result.tokens_out == 8
+    assert provider._client.responses.create.call_count == 2
+    assert provider._client.responses.create.call_args.kwargs["text"] == {
+        "format": {"type": "json_object"}
+    }
+
+
+def test_openai_responses_frontier_retries_when_final_call_returns_need_more():
+    from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
+    provider = OpenAIResponsesFrontierProvider(
+        FrontierLlmConfig(
+            provider="openai_responses",
+            api_key="sk-test",
+            api_base="https://opencode.ai/zen/go/v1",
+            model_path="hy4-flash",
+            temperature=1.0,
+        )
+    )
+    refusal = MagicMock(
+        output_text=json.dumps({"verdict": "NEED_MORE", "reason": "want explicit total"}),
+        usage=MagicMock(input_tokens=20, output_tokens=10),
+    )
+    recovered = MagicMock(
+        output_text=json.dumps({"analysis": "Photo shows 3 children.", "verdict": "ANSWER", "answer": "3"}),
+        usage=MagicMock(input_tokens=25, output_tokens=12),
+    )
+    provider._client.responses.create = MagicMock(side_effect=[refusal, recovered])
+
+    result = provider.answer(
+        system_prompt="Answer concisely.", msc="ctx", user_query="How many?", allow_need_more=False
+    )
+
+    assert result.verdict == "ANSWER"
+    assert result.answer == "3"
+    assert result.tokens_in == 45
+    assert result.tokens_out == 22
+    assert provider._client.responses.create.call_count == 2
+    first_instructions = provider._client.responses.create.call_args_list[0].kwargs["instructions"]
+    assert "NEED_MORE is NOT allowed" in first_instructions
+    assert '"analysis"' in first_instructions
+
+
+def test_openai_responses_frontier_final_call_returns_persistent_need_more_cleanly():
+    from engram.models.providers.openai_compat import OpenAIResponsesFrontierProvider
+
+    provider = OpenAIResponsesFrontierProvider(
+        FrontierLlmConfig(
+            provider="openai_responses",
+            api_key="sk-test",
+            api_base="https://opencode.ai/zen/go/v1",
+            model_path="hy4-flash",
+            temperature=1.0,
+        )
+    )
+    refusal = MagicMock(
+        output_text=json.dumps({"verdict": "NEED_MORE", "reason": "missing"}),
+        usage=MagicMock(input_tokens=10, output_tokens=5),
+    )
+    provider._client.responses.create = MagicMock(side_effect=[refusal, refusal])
+
+    result = provider.answer(
+        system_prompt="Answer concisely.", msc="ctx", user_query="q", allow_need_more=False
+    )
+
+    assert result.verdict == "NEED_MORE"
+    assert provider._client.responses.create.call_count == 2
+

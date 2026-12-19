@@ -7,6 +7,7 @@ provider_preflight, separately from ingestion, queries and semantic audits.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -69,10 +70,13 @@ def probe(core, frontier, directory):
             role = "frontier"
             trace.stage = "FRONTIER_PREFLIGHT"
             result = frontier.answer(
-                system_prompt="Readiness probe. Answer using only the supplied readiness marker. Return READY as the answer.",
+                system_prompt=(
+                    "Readiness probe. Answer using only the supplied readiness marker. "
+                    'Set the JSON "answer" field to the single word READY and nothing else.'
+                ),
                 msc='[{"source_kind":"preflight","text":"The readiness marker is READY."}]',
                 user_query="What is the readiness marker?", allow_need_more=False)
-            if result.verdict != "ANSWER" or (result.answer or "").strip(" .\n").upper() != "READY":
+            if result.verdict != "ANSWER" or not re.search(r"\bREADY\b", (result.answer or "").upper()):
                 raise ValueError("Invalid frontier readiness response")
             results.append({"role": role, "status": "PASSED"})
             record.update(status="PASSED", reason=None)

@@ -4483,22 +4483,37 @@ class MemoryRepository:
         """Find session IDs from current summaries; originals supply evidence."""
         if not search_query:
             return []
+        english_safe = (
+            "(position('&' in CAST(? AS TEXT)) = 0 "
+            "OR position('&' in to_tsquery('english', ?)::text) > 0)"
+        )
         rows = (
             self._tenant_connection(self._tenant(tenant_id))
             .execute(
-                "SELECT n.metadata->>'source_session_id' AS session_id "
+                "SELECT n.metadata->>'source_session_id' AS session_id, "
+                "GREATEST(ts_rank_cd(to_tsvector('simple', v.body), to_tsquery('simple', ?)), "
+                f"CASE WHEN {english_safe} THEN 0.9::real * ts_rank_cd(to_tsvector('english', v.body), to_tsquery('english', ?)) "
+                "ELSE 0::real END) AS score "
                 "FROM memory_nodes n JOIN memory_versions v "
                 "ON v.tenant_id = n.tenant_id AND v.id = n.current_version_id "
                 "WHERE n.tenant_id = ? AND n.memory_type = 'SESSION_SUMMARY' "
                 "AND n.status = 'ACTIVE' "
                 "AND n.metadata->>'source_session_id' IS NOT NULL "
                 "AND (CAST(? AS TEXT) IS NULL OR n.metadata->>'source_session_id' <> ?) "
-                "AND to_tsvector('simple', v.body) @@ to_tsquery('simple', ?) "
-                "ORDER BY v.asserted_at DESC, n.id LIMIT ?",
+                "AND (to_tsvector('simple', v.body) @@ to_tsquery('simple', ?) "
+                f"OR ({english_safe} AND to_tsvector('english', v.body) @@ to_tsquery('english', ?))) "
+                "ORDER BY score DESC, v.asserted_at DESC, n.id LIMIT ?",
                 (
+                    search_query,
+                    search_query,
+                    search_query,
+                    search_query,
                     tenant_id,
                     exclude_session_id,
                     exclude_session_id,
+                    search_query,
+                    search_query,
+                    search_query,
                     search_query,
                     max(1, min(limit, 30)),
                 ),

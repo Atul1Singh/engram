@@ -7,7 +7,9 @@ validated RetrievalPlan. The cascade, not the model, chooses the next tool.
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -40,24 +42,37 @@ _STOP_WORDS = frozenset(
         "you",
         "your",
         "he",
+        "him",
+        "his",
         "she",
+        "her",
+        "hers",
         "they",
+        "them",
+        "their",
+        "theirs",
         "it",
         "its",
+        "am",
         "is",
         "are",
         "was",
         "were",
         "be",
         "been",
+        "being",
         "do",
         "does",
         "did",
+        "doing",
         "have",
         "has",
         "had",
+        "having",
         "what",
         "who",
+        "whom",
+        "whose",
         "when",
         "where",
         "why",
@@ -67,6 +82,11 @@ _STOP_WORDS = frozenset(
         "could",
         "would",
         "should",
+        "will",
+        "may",
+        "might",
+        "must",
+        "shall",
         "please",
         "tell",
         "give",
@@ -84,15 +104,107 @@ _STOP_WORDS = frozenset(
         "to",
         "in",
         "on",
+        "at",
+        "by",
+        "as",
+        "if",
+        "up",
+        "down",
+        "out",
+        "off",
+        "into",
+        "over",
+        "under",
+        "above",
+        "below",
+        "through",
+        "between",
+        "during",
+        "while",
+        "against",
+        "until",
         "for",
         "from",
         "with",
         "and",
         "or",
+        "nor",
+        "but",
+        "yet",
+        "so",
+        "than",
+        "then",
+        "too",
+        "very",
+        "just",
+        "also",
+        "still",
+        "not",
+        "no",
+        "some",
+        "any",
+        "more",
+        "most",
+        "many",
+        "much",
+        "few",
+        "other",
+        "such",
+        "only",
+        "own",
+        "same",
+        "both",
+        "each",
+        "again",
+        "further",
+        "once",
+        "there",
+        "here",
+        "because",
+        "long",
+        "often",
+        "ago",
+        "likely",
+        "go",
+        "went",
+        "gone",
+        "get",
+        "got",
+        "together",
+        "times",
+        "time",
+        "kind",
+        "kinds",
+        "type",
+        "types",
+        "sort",
+        "sorts",
+        "thing",
+        "things",
+        "lot",
+        "lots",
         "this",
         "that",
         "those",
         "these",
+        "re",
+        "ve",
+        "ll",
+        "hadn",
+        "didn",
+        "doesn",
+        "don",
+        "isn",
+        "wasn",
+        "weren",
+        "wouldn",
+        "couldn",
+        "shouldn",
+        "won",
+        "hasn",
+        "haven",
+        "aren",
+        "ain",
         "last",
         "previous",
         "session",
@@ -105,12 +217,39 @@ _STOP_WORDS = frozenset(
     ]
 )
 
+_POSSESSIVE_RE = re.compile(r"['\u2019]s\b")
+
+
+def _stem_word(word: str) -> str:
+    """Lightweight English suffix stemmer used solely for ranking tie-breaks."""
+    if len(word) <= 3 or not word.isascii() or not word.isalpha():
+        return word
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    for suffix in ("ing", "ed", "es", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            if suffix == "s" and word.endswith("ss"):
+                return word
+            return word[: -len(suffix)]
+    return word
+
+
+def _lexical_words(text: str) -> list[str]:
+    """Return deduplicated, sanitized content words for lexical search/ranking."""
+    cleaned = _POSSESSIVE_RE.sub("", text.casefold())
+    words = re.findall(r"[^\W_]+", cleaned, flags=re.UNICODE)
+    return list(
+        dict.fromkeys(
+            word
+            for word in words
+            if word not in _STOP_WORDS and not (len(word) == 1 and word.isascii() and word.isalpha())
+        )
+    )
+
 
 def lexical_query(query: str) -> str:
     """Make a bounded OR tsquery from words, with no tsquery operators from input."""
-    words = re.findall(r"[^\W_]+", query.casefold(), flags=re.UNICODE)
-    words = list(dict.fromkeys(word for word in words if word not in _STOP_WORDS))[:24]
-    return " | ".join(words)
+    return " | ".join(_lexical_words(query)[:24])
 
 
 _PREDICATE_SEARCH_TERMS = {
@@ -427,23 +566,65 @@ class MemoryTools:
                 source_kind="caller_context", tenant_id=self.tenant_id)])
         return ConversationContext()
 
-    def _search_query(self, plan):
-        full = lexical_query(plan.query)
-        if self.ctx.cfg.retrieval.quality_mode != "enforce":
-            return lexical_query(" ".join([plan.query, *plan.entity_hints]))
-        names = set(lexical_query(" ".join(plan.entity_hints)).split(" | "))
-        topical = [word for word in full.split(" | ") if word not in names]
+    def _topical_terms(self, plan) -> list[str]:
+        names = set(_lexical_words(" ".join(plan.entity_hints)))
+        topical = [word for word in _lexical_words(plan.query) if word not in names]
         from engram.predicate_registry import normalize_predicate
         for predicate in [plan.predicate_hint, *plan.required_predicates]:
             if predicate:
                 topical.extend(_PREDICATE_SEARCH_TERMS.get(
                     normalize_predicate(predicate).canonical_predicate, "").split())
-        topical = list(dict.fromkeys(topical))[:32]
+        return list(dict.fromkeys(topical))[:32]
+
+    _BROAD_QUERY_RE = re.compile(
+        r"\b(?:all|every|list|activities|events|hobbies|interests)\b"
+        r"|\bwhat\s+(?:are|were)\s+(?:some|the)\s+[a-z]{3,}s\b"
+        r"|\bwhat\s+(?:kinds?|types?)\s+of\b",
+        re.I,
+    )
+    _WHAT_PLURAL_RE = re.compile(
+        r"\bwhat\s+([a-z]{3,}s)\s+(?:did|does|do|has|have|had|would|will|can|could|are|were)\b",
+        re.I,
+    )
+    _SINGULAR_S_WORDS = frozenset(
+        {
+            "does", "this", "else", "hers", "ours", "theirs", "plus", "less", "news",
+            "politics", "physics", "ethics", "mathematics", "economics", "gymnastics",
+            "athletics", "tennis", "series", "species", "christmas", "thanks", "campus",
+            "status", "focus", "bonus", "canvas", "citrus", "circus", "crisis", "basis",
+            "thesis",
+        }
+    )
+
+    @classmethod
+    def is_broad_enumeration(cls, query: str) -> bool:
+        """Return True for broad factual multi-item or open-set enumeration queries."""
+        if re.search(r"\blikely\b", query, re.I):
+            return False
+        if cls._BROAD_QUERY_RE.search(query):
+            return True
+        match = cls._WHAT_PLURAL_RE.search(query)
+        if not match:
+            return False
+        noun = match.group(1).casefold()
+        return not noun.endswith(("ss", "us", "is")) and noun not in cls._SINGULAR_S_WORDS
+
+    def _expanded_terms(self, plan, *, exclude: set[str]) -> list[str]:
+        raw = getattr(plan, "search_terms", None) or ()
+        if not raw:
+            return []
+        return [word for word in _lexical_words(" ".join(str(t) for t in raw)) if word not in exclude][:20]
+
+    def _search_query(self, plan):
+        if self.ctx.cfg.retrieval.quality_mode != "enforce":
+            return lexical_query(" ".join([plan.query, *plan.entity_hints]))
+        names = set(_lexical_words(" ".join(plan.entity_hints)))
+        topical = self._topical_terms(plan)
         # Requiring both an entity and topic prevents popular names alone
         # dominating top-K. Fallback remains bounded and server-authored.
-        if topical and names - {""}:
-            return "(" + " | ".join(sorted(names - {""})) + ") & (" + " | ".join(topical) + ")"
-        return " | ".join(list(dict.fromkeys([*full.split(" | "), *topical]))[:40]).strip(" |")
+        if topical and names:
+            return "(" + " | ".join(sorted(names)) + ") & (" + " | ".join(topical) + ")"
+        return " | ".join(list(dict.fromkeys([*_lexical_words(plan.query), *topical]))[:40]).strip(" |")
 
     @staticmethod
     def _time_relevance(row, plan):
@@ -481,31 +662,179 @@ class MemoryTools:
                 item["reference_bundles"] = list(dict.fromkeys([*item.get("reference_bundles", []), bundle]))
         return list(by_id.values())
 
-    def _search_records(self, plan, **kwargs):
+    def _search_records(self, plan, *, summary_fallback_search: str | None = None, **kwargs):
         cfg = self.ctx.cfg.retrieval
         limit = cfg.conversation_candidates if cfg.quality_mode == "enforce" else cfg.past_session_limit
-        records = self.ctx.control_plane.search_session_events(self._search_query(plan),
+        primary = self._search_query(plan)
+        records = self.ctx.control_plane.search_session_events(primary,
             tenant_id=self.tenant_id, limit=limit, **kwargs)
-        if not records and cfg.quality_mode == "enforce":
-            records = self.ctx.control_plane.search_session_events(lexical_query(plan.query),
-                tenant_id=self.tenant_id, limit=limit, **kwargs)
         if cfg.quality_mode == "enforce":
-            terms = set(lexical_query(plan.query).split(" | "))
-            remaining, selected, covered = list(records), [], set()
+            def has_lexical_hit(rows):
+                if not rows:
+                    return False
+                if "score" not in rows[0]:
+                    return True
+                return any(float(row.get("score") or 0) > 0 for row in rows)
+
+            primary_ids = {
+                str(row["event_id"])
+                for row in records
+                if row.get("event_id") is not None
+                and ("score" not in row or float(row.get("score") or 0) > 0)
+            }
+            topical = self._topical_terms(plan)
+            names_lex = set(_lexical_words(" ".join(plan.entity_hints)))
+            expanded = self._expanded_terms(plan, exclude=names_lex | set(topical))
+            is_broad = self.is_broad_enumeration(plan.query)
+            topical_query = " | ".join(topical[:32])
+            if not has_lexical_hit(records) and topical_query and topical_query != primary:
+                # Topic-only fallback recovers turns from another speaker (or nickname)
+                # that omit the queried entity name without flooding with name-only turns.
+                topic_kwargs = {**kwargs, "session_ids": []} if "session_ids" in kwargs else kwargs
+                extra = self.ctx.control_plane.search_session_events(
+                    topical_query, tenant_id=self.tenant_id, limit=limit, **topic_kwargs
+                )
+                if extra:
+                    by_id = {row["event_id"]: row for row in records}
+                    for row in extra:
+                        prev = by_id.get(row["event_id"])
+                        if prev is None or float(row.get("score") or 0) > float(prev.get("score") or 0):
+                            by_id[row["event_id"]] = row
+                    records = list(by_id.values())
+            lexical_hits = [
+                row for row in records if "score" not in row or float(row.get("score") or 0) > 0
+            ]
+            lexical_count = len(lexical_hits)
+            has_unmatched_topical = False
+            if lexical_hits and topical and expanded:
+                hit_words: set[str] = set()
+                hit_stems: set[str] = set()
+                for row in lexical_hits:
+                    cleaned_hit = _POSSESSIVE_RE.sub("", _record_text(row).casefold())
+                    ws = re.findall(r"[^\W_]+", cleaned_hit)
+                    hit_words.update(ws)
+                    hit_stems.update(_stem_word(w) for w in ws)
+                has_unmatched_topical = any(
+                    len(w) >= 4
+                    and not w.isdigit()
+                    and w not in hit_words
+                    and _stem_word(w) not in hit_stems
+                    for w in topical
+                )
+            used_expanded = False
+            if expanded and not kwargs.get("only_session_id") and (
+                not has_lexical_hit(records) or is_broad or lexical_count < 4 or has_unmatched_topical
+            ):
+                exp_query = (
+                    "(" + " | ".join(sorted(names_lex)) + ") & (" + " | ".join(expanded) + ")"
+                    if names_lex
+                    else " | ".join(expanded)
+                )
+                exp_kwargs = {**kwargs, "session_ids": []} if "session_ids" in kwargs else kwargs
+                extra = self.ctx.control_plane.search_session_events(
+                    exp_query, tenant_id=self.tenant_id, limit=limit, **exp_kwargs
+                )
+                if extra:
+                    used_expanded = True
+                    by_id = {row["event_id"]: row for row in records}
+                    for row in extra:
+                        prev = by_id.get(row["event_id"])
+                        if prev is None or float(row.get("score") or 0) > float(prev.get("score") or 0):
+                            by_id[row["event_id"]] = row
+                    records = list(by_id.values())
+            if not records:
+                fallback_kwargs = dict(kwargs)
+                if summary_fallback_search and not fallback_kwargs.get("session_ids"):
+                    summaries = getattr(self.ctx.repository(), "search_session_summaries", None)
+                    if callable(summaries):
+                        with suppress(Exception):
+                            fallback_kwargs["session_ids"] = [
+                                row["session_id"]
+                                for row in summaries(
+                                    summary_fallback_search,
+                                    tenant_id=self.tenant_id,
+                                    exclude_session_id=self.session_id,
+                                    limit=cfg.past_session_limit,
+                                )
+                            ]
+                records = self.ctx.control_plane.search_session_events(lexical_query(plan.query),
+                    tenant_id=self.tenant_id, limit=limit, **fallback_kwargs)
+            rank_terms = set(topical) if topical else set(_lexical_words(plan.query))
+            rank_stems = {_stem_word(word) for word in rank_terms}
+            exp_terms = set(expanded)
+            exp_stems = {_stem_word(word) for word in exp_terms}
+            all_terms = rank_terms | exp_terms
+            all_stems = rank_stems | exp_stems
             names = {name.casefold() for name in plan.entity_hints}
-            def features(row):
+            parsed = []
+            word_df: Counter[str] = Counter()
+            stem_df: Counter[str] = Counter()
+            for row in records:
                 # session_context can mention many unrelated entities. Rank
                 # only the actual source utterances that will reach packing.
                 text = _record_text(row).casefold()
                 bindings = {name for name in names if re.search(r"\b" + re.escape(name) + r"\b", text)}
-                words = set(re.findall(r"[^\W_]+", text))
-                return bindings, len(terms.intersection(words))
+                words = set(re.findall(r"[^\W_]+", _POSSESSIVE_RE.sub("", text)))
+                stems = {_stem_word(word) for word in words}
+                word_df.update(words.intersection(all_terms))
+                stem_df.update(stems.intersection(all_stems))
+                parsed.append((row, bindings, words, stems))
+            n_docs = len(parsed)
+            remaining = []
+            for row, bindings, words, stems in parsed:
+                pri_exact = sum(
+                    math.log((n_docs + 1) / (word_df[w] + 1)) for w in rank_terms if w in words
+                )
+                pri_stem = sum(
+                    math.log((n_docs + 1) / (stem_df[s] + 1)) for s in rank_stems if s in stems
+                )
+                exp_exact = 0.5 * sum(
+                    math.log((n_docs + 1) / (word_df[w] + 1)) for w in exp_terms if w in words
+                )
+                exp_stem = 0.5 * sum(
+                    math.log((n_docs + 1) / (stem_df[s] + 1)) for s in exp_stems if s in stems
+                )
+                has_score = 1 if ("score" not in row or float(row.get("score") or 0) > 0) else 0
+                is_primary = str(row.get("event_id") or "") in primary_ids
+                pg_score = float(row.get("score") or 0.0)
+                time_rel = self._time_relevance(row, plan)
+                remaining.append(
+                    (
+                        row, bindings, has_score, pri_exact, pri_stem,
+                        pg_score, time_rel, is_primary, exp_exact, exp_stem,
+                    )
+                )
+            selected, covered = [], set()
+            session_counts: Counter[str] = Counter()
+            primary_quota = max(1, (cfg.past_session_limit * 2 + 2) // 3)
+            primary_selected = 0
+            share_with_expanded = is_broad or (used_expanded and has_unmatched_topical)
             while remaining and len(selected) < cfg.past_session_limit:
-                remaining.sort(key=lambda row: (-len(features(row)[0] - covered), -features(row)[1],
-                                                -self._time_relevance(row, plan)))
+                need_primary = primary_selected < primary_quota
+                remaining.sort(
+                    key=lambda entry: (
+                        -entry[2],
+                        -len(entry[1] - covered),
+                        session_counts[entry[0].get("session_id") or ""] if is_broad else 0,
+                        0
+                        if (entry[7] if (not share_with_expanded or need_primary) else not entry[7])
+                        else 1,
+                        -entry[3],
+                        -entry[4],
+                        -entry[8],
+                        -entry[9],
+                        -entry[5],
+                        -entry[6],
+                        str(entry[0].get("event_id") or ""),
+                    )
+                )
                 best = remaining.pop(0)
-                selected.append(best)
-                covered.update(features(best)[0])
+                selected.append(best[0])
+                covered.update(best[1])
+                if best[7]:
+                    primary_selected += 1
+                if is_broad and best[0].get("session_id"):
+                    session_counts[best[0]["session_id"]] += 1
             records = self._reference_neighbors(selected)
         return _pack_records(records, cfg.session_budget_tokens, tenant_id=self.tenant_id,
                              defer_packing=cfg.quality_mode == "enforce")
@@ -523,23 +852,59 @@ class MemoryTools:
         search = lexical_query(" ".join([plan.query, *plan.entity_hints]))
         if not search:
             return ConversationContext()
+        topical = self._topical_terms(plan)
+        names_lex = set(_lexical_words(" ".join(plan.entity_hints)))
+        expanded = self._expanded_terms(plan, exclude=names_lex | set(topical))
+        is_broad = self.is_broad_enumeration(plan.query)
+        summary_search = " | ".join(topical[:24]) if topical else search
         session_ids: list[str] = []
         degraded: list[str] = []
+        used_entity_fallback = False
         summaries = getattr(self.ctx.repository(), "search_session_summaries", None)
         if callable(summaries):
             try:
                 session_ids = [
                     row["session_id"]
                     for row in summaries(
-                        search,
+                        summary_search,
                         tenant_id=self.tenant_id,
                         exclude_session_id=self.session_id,
                         limit=self.ctx.cfg.retrieval.past_session_limit,
                     )
                 ]
+                if expanded and (len(session_ids) < 3 or is_broad):
+                    extra_sids = [
+                        row["session_id"]
+                        for row in summaries(
+                            " | ".join(expanded[:20]),
+                            tenant_id=self.tenant_id,
+                            exclude_session_id=self.session_id,
+                            limit=self.ctx.cfg.retrieval.past_session_limit,
+                        )
+                    ]
+                    session_ids = list(dict.fromkeys([*session_ids, *extra_sids]))[
+                        : self.ctx.cfg.retrieval.past_session_limit
+                    ]
+                if not session_ids and summary_search != search and self.ctx.cfg.retrieval.quality_mode != "enforce":
+                    used_entity_fallback = True
+                    session_ids = [
+                        row["session_id"]
+                        for row in summaries(
+                            search,
+                            tenant_id=self.tenant_id,
+                            exclude_session_id=self.session_id,
+                            limit=self.ctx.cfg.retrieval.past_session_limit,
+                        )
+                    ]
             except Exception:
                 degraded.append("session_summary_search")
-        result = self._search_records(plan, exclude_session_id=self.session_id, session_ids=session_ids)
+        fallback_hint = search if (summary_search != search and not used_entity_fallback and not degraded) else None
+        result = self._search_records(
+            plan,
+            summary_fallback_search=fallback_hint,
+            exclude_session_id=self.session_id,
+            session_ids=session_ids,
+        )
         result.degraded = degraded
         return result
 

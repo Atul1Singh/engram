@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from engram.models.budget import BudgetExceededError, check_deadline
@@ -42,6 +43,9 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
     ]
     all_items, verified = [], []
     decision = None
+    best_decision = None
+    best_items = None
+    ambiguous_error = None
     context_text = ""
     md.temporal_scope = plan.temporal_scope.model_dump(mode="json")
     assessment = EvidenceAssessment(
@@ -174,11 +178,14 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
                         if answer and required_sources <= {c["evidence_id"] for c in md.declared_support}:
                             return finish(answer, checked.state, "sufficient-at-" + level)
                         md.declared_support = []
-            return finish(
-                f"I found multiple people or entities named {error.alias}. Please provide more identifying context.",
-                "INSUFFICIENT_EVIDENCE",
-                "ambiguous-entity-reference",
+            trace.update(
+                status="ambiguous",
+                alias=error.alias,
+                candidates=len(error.candidate_ids),
             )
+            if ambiguous_error is None:
+                ambiguous_error = error
+            continue
         except (AttributeError, TypeError, KeyError, AssertionError):
             # Engine defects must surface as failed evaluations, rather than
             # masquerading as an ordinary unavailable search dependency.
@@ -192,7 +199,7 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
         finally:
             md.latency_ms[name] = (time.perf_counter() - stamp) * 1000
         controller.prepare()
-        decision = controller.assess(all_items, level)
+        decision = controller.assess(all_items, level, expanded_terms=tuple(plan.search_terms))
         assessment = EvidenceAssessment(
             state=AnswerabilityState(decision.state),
             verified_evidence=verified,
@@ -204,15 +211,68 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
         md.missing_evidence = assessment.missing_evidence
         _notify_step(on_step, md, "sufficiency")
         if decision.state == "CONFLICTING_EVIDENCE":
-            return finish(
-                "The supporting sources conflict. I cannot resolve them into one reliable answer.",
-                decision.state,
-                "conflicting-source-evidence",
+            if (
+                decision.basis == "semantic"
+                and controller.assessments < ctx.cfg.retrieval.sufficiency_max_assessments
+                and float(getattr(ctx.cfg.core_model, "temperature", 0.0) or 0.0) >= 0.8
+            ):
+                confirmed = controller.assess(
+                    all_items,
+                    level,
+                    expanded_terms=tuple(plan.search_terms),
+                    bypass_memo=True,
+                )
+                decision = confirmed
+                assessment = EvidenceAssessment(
+                    state=AnswerabilityState(decision.state),
+                    verified_evidence=verified,
+                    missing_evidence=[
+                        r.requirement_id for r in decision.requirements if r.status != "SUPPORTED"
+                    ],
+                    reason=decision.reason,
+                )
+                md.missing_evidence = assessment.missing_evidence
+            if decision.state == "CONFLICTING_EVIDENCE":
+                return finish(
+                    "The supporting sources conflict. I cannot resolve them into one reliable answer.",
+                    decision.state,
+                    "conflicting-source-evidence",
+                )
+        if decision.state in {"ANSWERABLE", "PARTIALLY_ANSWERABLE"} and (
+            best_decision is None
+            or decision.state == "ANSWERABLE"
+            or best_decision.state != "ANSWERABLE"
+        ):
+            best_decision = decision
+            best_items = list(controller.items)
+        defer_l1 = (
+            level == "L1"
+            and cap >= 2
+            and bool(session_id)
+            and ctx.control_plane is not None
+            and plan.intent.value == "semantic"
+            and not re.search(
+                r"\b(?:just|right now|today|tonight|this session|this conversation|above|earlier here|mentioned here)\b",
+                query,
+                re.I,
             )
-        if answer := controller.answer(decision):
+        )
+        if not defer_l1 and (answer := controller.answer(decision)):
             return finish(answer, decision.state, "sufficient-at-" + level)
     if decision and (answer := controller.answer(decision, terminal=True)):
         return finish(answer, decision.state, "supported-at-exhaustion")
+    if (
+        best_decision is not None
+        and best_decision is not decision
+        and best_items is not None
+        and (decision is None or decision.state == "INSUFFICIENT_EVIDENCE")
+    ):
+        previous_items = controller.items
+        controller.items = best_items
+        if answer := controller.answer(best_decision, terminal=True):
+            decision = best_decision
+            return finish(answer, best_decision.state, "supported-at-exhaustion")
+        controller.items = previous_items
     if (
         cap >= 3 and decision and decision.state == "INSUFFICIENT_EVIDENCE"
         and controller.assessments < ctx.cfg.retrieval.sufficiency_max_assessments
@@ -234,11 +294,72 @@ def run_quality_cascade(ctx, *, session_id, query, session_context, max_depth, o
                 )
             if recovered.state == "ANSWERABLE" and (answer := controller.answer(recovered)):
                 return finish(answer, recovered.state, "supported-at-exhaustion")
+    if (
+        best_decision is None
+        and cap >= 2
+        and decision
+        and decision.state == "INSUFFICIENT_EVIDENCE"
+        and controller.items
+        and controller.assessments < ctx.cfg.retrieval.sufficiency_max_assessments
+        and controller.generations < 2
+        and not md.degraded_sources
+        and float(getattr(ctx.cfg.core_model, "temperature", 0.0) or 0.0) >= 0.8
+    ):
+        from engram.retrieval.tools import _POSSESSIVE_RE, _lexical_words, _stem_word
+
+        entity_words = [w for w in _lexical_words(" ".join(plan.entity_hints))]
+        entity_set = set(entity_words)
+        topical_words = [w for w in _lexical_words(query) if w not in entity_set]
+        topical_stems = {_stem_word(w) for w in topical_words}
+        has_candidate = False
+        for item in controller.items:
+            if not item.text:
+                continue
+            low = _POSSESSIVE_RE.sub("", item.text.casefold())
+            if entity_words and not any(re.search(r"\b" + re.escape(e) + r"\b", low) for e in entity_words):
+                continue
+            if topical_words:
+                toks = set(re.findall(r"[^\W_]+", low))
+                if not (toks & set(topical_words) or {_stem_word(t) for t in toks} & topical_stems):
+                    continue
+            has_candidate = True
+            break
+        if has_candidate:
+            recheck_stage = md.levels_visited[-1] if md.levels_visited else "L3_VECTOR"
+            rechecked = controller.assess(
+                controller.items,
+                recheck_stage,
+                expanded_terms=tuple(plan.search_terms),
+                bypass_memo=True,
+            )
+            if rechecked.state == "CONFLICTING_EVIDENCE":
+                return finish(
+                    "The supporting sources conflict. I cannot resolve them into one reliable answer.",
+                    rechecked.state,
+                    "conflicting-source-evidence",
+                )
+            if rechecked.state in {"ANSWERABLE", "PARTIALLY_ANSWERABLE"} and (
+                answer := controller.answer(rechecked, terminal=True)
+            ):
+                return finish(answer, rechecked.state, "supported-at-exhaustion")
     if md.degraded_sources:
         return finish(
             "Some retrieval or answer services were unavailable. I could not verify a complete answer.",
             "INSUFFICIENT_EVIDENCE",
             "dependency-unavailable",
+        )
+    if (
+        ambiguous_error is not None
+        and not verified
+        and not any(
+            t.get("name") in {"semantic_memory_search", "graph_search"} and t.get("records", 0) > 0
+            for t in md.tool_calls
+        )
+    ):
+        return finish(
+            f"I found multiple people or entities named {ambiguous_error.alias}. Please provide more identifying context.",
+            "INSUFFICIENT_EVIDENCE",
+            "ambiguous-entity-reference",
         )
     return finish(
         "I don't have enough verified information to answer the complete question.",

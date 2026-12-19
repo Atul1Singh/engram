@@ -118,7 +118,7 @@ class CoreModelConfig(BaseModel):
     max_tokens: int = 2048
     # Responses models count hidden reasoning against max_output_tokens. Keep
     # the effort low so structured calls retain budget for their JSON result.
-    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = "low"
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = "low"
     timeout_seconds: int = 60
 
 
@@ -140,7 +140,7 @@ class FrontierLlmConfig(BaseModel):
     temperature: float = 1.0
     max_tokens: int = 4096
     # Low reasoning effort leaves enough output budget for JSON.
-    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = "low"
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = "low"
 
 
 class FilesystemConfig(BaseModel):
@@ -274,7 +274,7 @@ class RetrievalConfig(BaseModel):
     sufficiency_max_assessments: int = Field(default=6, ge=0, le=6)
     sufficiency_input_tokens: int = Field(default=6000, ge=256, le=20000)
     sufficiency_output_tokens: int = Field(default=2048, ge=128, le=4096)
-    conversation_candidates: int = Field(default=30, ge=1, le=30)
+    conversation_candidates: int = Field(default=30, ge=1, le=80)
     l0_skip: bool = False
     session_budget_tokens: int = Field(default=6000, ge=256, le=20000)
     past_session_limit: int = Field(default=8, ge=1, le=30)
