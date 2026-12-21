@@ -176,6 +176,15 @@ class EngramClient:
             raise EngramError(f"ingest failed: {resp.status_code} {resp.text}")
         return resp.json()
 
+    def get_event(self, event_id: str) -> dict[str, Any]:
+        resp = self._http.get(f"/api/v1/events/{event_id}")
+        resp.raise_for_status()
+        return resp.json()
+
+    def retry_event(self, event_id: str) -> None:
+        resp = self._http.post(f"/api/v1/events/{event_id}/retry")
+        resp.raise_for_status()
+
     # -- drain (Issue A) ---------------------------------------------------
 
     def consolidation_status(self) -> dict[str, Any]:
